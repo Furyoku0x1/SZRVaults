@@ -9,6 +9,7 @@ import {
 } from "../../src/strategies/IndexPoolAccumulationStrategy.sol";
 import { IndexYieldVault } from "../../src/vault/IndexYieldVault.sol";
 import { IndexYieldVaultFactory } from "../../src/vault/IndexYieldVaultFactory.sol";
+import { IndexPoolZap, IZapVaultFactory } from "../../src/zap/IndexPoolZap.sol";
 import { MockIndexPool, MockIndexPoolFactory } from "../mocks/MockIndexPool.sol";
 
 /// @notice Rehearsal fork test against Elysium (`chain ID 99901`), gated on `ELYSIUM_RPC_URL`.
@@ -85,5 +86,31 @@ contract ElysiumVaultForkTest is Test {
         (uint256 harvested, uint256 outReceived,) = vault.harvest("");
         assertGt(harvested, 0);
         assertGt(outReceived, 180e18);
+
+        _rehearseNativeHypeZap(poolFactory, vaultFactory, vault);
+    }
+
+    function _rehearseNativeHypeZap(
+        MockIndexPoolFactory poolFactory,
+        IndexYieldVaultFactory vaultFactory,
+        IndexYieldVault vault
+    ) internal {
+        IndexPoolZap zap = new IndexPoolZap(
+            poolFactory, IZapVaultFactory(address(vaultFactory)), ELYSIUM_WHYPE
+        );
+        address user = address(0xA11CE);
+        vm.deal(user, 10e18);
+        uint256[] memory autoSplit = new uint256[](0);
+        vm.startPrank(user);
+        (, uint256 vShares) = zap.zapDepositVault{ value: 10e18 }(
+            address(vault), address(0), 10e18, autoSplit, 1, user, block.timestamp
+        );
+        vault.approve(address(zap), vShares);
+        (, uint256 hypeBack) = zap.zapRedeemVault(
+            address(vault), vShares, address(0), 9.5e18, user, block.timestamp
+        );
+        vm.stopPrank();
+        assertGt(hypeBack, 9.5e18);
+        assertEq(address(zap).balance, 0);
     }
 }

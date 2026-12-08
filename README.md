@@ -38,6 +38,22 @@ Spec: [docs/specs/index-yield-vaults.md](docs/specs/index-yield-vaults.md).
   skimming) behind a swappable `IPerpExecutionLane` interface ready for `ElysiumCoreWriter`,
   streaming realized profits back to depositors as USDC or Ratchet-to-Spot tokens.
 
+- **`src/zap/IndexPoolZap.sol`** — Stateless single-token zap (ERC-20 or native `HYPE`/`ETH`)
+  working both standalone for SZR `IndexPool`s (`zapJoin`/`zapExit`) and directly with
+  `IndexYieldVault` (`zapDepositVault`/`zapRedeemVault`), with full dust refunds and zero
+  retained balances (spec: [docs/specs/index-pool-zap.md](docs/specs/index-pool-zap.md)).
+- **`src/oracles/ChainlinkOracle.sol`** — Chainlink USD oracle implementing `IHyperCoreOracle`
+  so all strategies work natively on Robinhood Chain (Borro stock feeds + USDG) and other EVM
+  chains.
+- **`src/strategies/MorphoVaultLendingStrategy.sol`** — Yield-on-yield strategy lending
+  harvested index yield into Morpho Vault V2 / MetaMorpho and Borro Markets ERC-4626 vaults
+  (`bUSDG`, `bSPY`, `bNVDA`, `steakUSDG`, etc.).
+- **`src/lending/MorphoVaultRepayer.sol`** & **`src/lending/MorphoCollateralRepayer.sol`** —
+  Self-repaying Morpho Blue / Borro loan managers (both vault-yield repayment and zero-wrap
+  Morpho `setAuthorization` collateral-growth repayment) with automatic overflow into a
+  lending vault once debt hits zero (spec:
+  [docs/specs/morpho-borro-lending-repay.md](docs/specs/morpho-borro-lending-repay.md)).
+
 ## Verify
 
 ```sh
@@ -47,8 +63,9 @@ python3 tools/check_style.py
 forge test
 ```
 
-Run the Elysium fork rehearsal:
+Run the Elysium and Robinhood Chain (Borro) fork rehearsals:
 
 ```sh
-ELYSIUM_RPC_URL=https://rpc.elysium.kinetiq.xyz forge test --match-path "test/fork/*" -vv
+ELYSIUM_RPC_URL=https://rpc.elysium.kinetiq.xyz forge test --match-path "test/fork/ElysiumVaultFork.t.sol" -vv
+ROBINHOOD_RPC_URL=https://rpc.mainnet.chain.robinhood.com forge test --match-path "test/fork/RobinhoodBorroFork.t.sol" -vv
 ```

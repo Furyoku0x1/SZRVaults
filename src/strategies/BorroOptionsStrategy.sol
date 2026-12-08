@@ -107,6 +107,8 @@ contract BorroOptionsStrategy is BaseAccumulationStrategy {
         _validateConfig(cfg);
         (, address sVault, bool allowed) = cfg.optionsDesk.stocks(cfg.stockFeed);
         if (!allowed) revert InvalidStockFeed();
+        // Strike and premium bounds assume an 8-decimal USD feed.
+        if (IChainlinkAggregator(cfg.stockFeed).decimals() != 8) revert InvalidStockFeed();
         if (sVault == address(0)) revert InvalidStockFeed();
 
         address usdgAddr = cfg.optionsDesk.usdg();
@@ -161,31 +163,31 @@ contract BorroOptionsStrategy is BaseAccumulationStrategy {
         emit ClaimBountyLowered(nextBountyBps);
     }
 
-    /// @notice Converts harvested `IndexPool` shares into `USDG` for buying options. If
-    /// `strategyData` encodes `(uint256 orderId, uint128 units)`, immediately fills that ask.
-    function executeHarvest(uint256 yieldShares, bytes calldata strategyData)
+    /// @notice Converts harvested `IndexPool` shares into `USDG` for buying options.
+    /// @dev `strategyData` is ignored: harvests are permissionless, and letting the caller pick
+    /// an ask let anyone sell the strategy a worthless option at the premium cap.
+    function executeHarvest(uint256 yieldShares, bytes calldata)
         external
         nonReentrant
         onlyVault
         returns (uint256)
     {
         if (yieldShares == 0) revert ZeroAmount();
-        (address[] memory tokens,) = _exitIndexPool(yieldShares);
-        (uint256 usdgOut, uint256 convertedUsd) = _swapBasketOnPool(indexPool, tokens, usdg);
-        _enforceOracleFloor(convertedUsd, usdg, usdgOut);
+        (address[] memory tokens, uint256[] memory received) = _exitIndexPool(yieldShares);
+        (uint256 usdgOut, uint256 swappedOut, uint256 swappedUsd) =
+            _swapBasketOnPool(indexPool, tokens, received, usdg);
+        if (usdgOut == 0) revert NothingConverted();
+        _enforceSwapFloor(swappedUsd, usdg, swappedOut);
 
         optionBudgetUsdg += usdgOut;
         emit BudgetFunded(yieldShares, usdgOut, optionBudgetUsdg);
-
-        if (strategyData.length != 0) {
-            (uint256 orderId, uint128 units) = abi.decode(strategyData, (uint256, uint128));
-            _buyAsk(orderId, units);
-        }
         return 0;
     }
 
-    /// @notice Permissionless fill of a resting ask on `OptionsDesk` within immutable guardrails.
-    function buyAsk(uint256 orderId, uint128 units) external nonReentrant {
+    /// @notice Curator fill of a resting ask on `OptionsDesk` within immutable guardrails. The
+    /// guardrails cap premium as a share of spot, not against fair value, so choosing which ask
+    /// to fill is a curator decision.
+    function buyAsk(uint256 orderId, uint128 units) external nonReentrant onlyCurator {
         _buyAsk(orderId, units);
     }
 
@@ -239,6 +241,9 @@ contract BorroOptionsStrategy is BaseAccumulationStrategy {
         returns (uint256 rewardSent, uint256 keeperPaid)
     {
         IBorroOptionsDesk.Series memory sr = optionsDesk.seriesOf(seriesId);
+        // Only this strategy's own mandate: a foreign series pays in a different token.
+        if (sr.feed != stockFeed) revert InvalidOrder();
+        if (sr.isCall != isCall) revert InvalidOrder();
         if (!sr.settled) {
             if (settleRoundId == 0) revert SeriesNotSettled();
             optionsDesk.settle(seriesId, settleRoundId);
@@ -246,7 +251,10 @@ contract BorroOptionsStrategy is BaseAccumulationStrategy {
         uint256 units = optionsDesk.balanceOf(address(this), uint256(seriesId));
         if (units == 0) revert NothingToClaim();
 
-        uint256 paid = optionsDesk.claim(seriesId, units, payoutAsShares);
+        // Pay out what actually arrived, never the desk's reported figure.
+        uint256 beforeBal = rewardToken.balanceOf(address(this));
+        optionsDesk.claim(seriesId, units, payoutAsShares);
+        uint256 paid = rewardToken.balanceOf(address(this)) - beforeBal;
         if (paid != 0) {
             keeperPaid = paid * claimBountyBps / 10_000;
             if (keeperPaid != 0) rewardToken.safeTransfer(msg.sender, keeperPaid);

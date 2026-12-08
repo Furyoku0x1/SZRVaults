@@ -364,6 +364,15 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
     /// bounty out of returned `outputToken`, and streams the net proceeds to shareholders.
     function harvest(bytes calldata strategyData)
         external
+        returns (uint256 sharesHarvested, uint256 outputReceived, uint256 keeperPaid)
+    {
+        return harvest(type(uint256).max, strategyData);
+    }
+
+    /// @notice As `harvest`, converting at most `maxShares`. Lets keepers work through a
+    /// backlog larger than the pool's swap depth or outflow limit in pieces.
+    function harvest(uint256 maxShares, bytes calldata strategyData)
+        public
         nonReentrant
         returns (uint256 sharesHarvested, uint256 outputReceived, uint256 keeperPaid)
     {
@@ -372,10 +381,11 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
         _accrueYield();
         _checkpoint();
         sharesHarvested = pendingYieldShares;
+        if (sharesHarvested > maxShares) sharesHarvested = maxShares;
         if (sharesHarvested == 0) revert NothingToHarvest();
         if (sharesHarvested < minHarvestShares) revert BelowMinHarvest();
 
-        pendingYieldShares = 0;
+        pendingYieldShares -= sharesHarvested;
         indexPool.safeTransfer(strategy, sharesHarvested);
 
         uint256 beforeOut = outputToken.balanceOf(address(this));
@@ -450,6 +460,8 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
 
     function maxDeposit(address) external view returns (uint256) {
         if (depositsPaused) return 0;
+        (bool ok,) = _safeReadGrowthIndex();
+        if (!ok) return 0;
         uint256 supply = totalSupply();
         if (supply == 0) return 0;
         if (supply >= depositCap) return 0;
@@ -460,6 +472,8 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
 
     function maxMint(address) external view returns (uint256) {
         if (depositsPaused) return 0;
+        (bool ok,) = _safeReadGrowthIndex();
+        if (!ok) return 0;
         uint256 supply = totalSupply();
         if (supply == 0) return 0;
         if (supply >= depositCap) return 0;
@@ -522,6 +536,10 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
         if (receiver == address(0)) revert ZeroAddress();
         if (depositsPaused) revert DepositsPaused();
         if (totalSupply() == 0) revert NotSeeded();
+        // With the index unreadable, yield cannot be split off first, and the new principal
+        // would later be skimmed for growth it never earned.
+        (bool ok,) = _safeReadGrowthIndex();
+        if (!ok) revert PoolNotReady();
     }
 
     /// @dev Separates index-share growth into `pendingYieldShares` using a strict high-water mark.

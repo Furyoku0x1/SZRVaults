@@ -25,6 +25,13 @@ interface IPerpExecutionLane {
 
     /// @notice Initiates withdrawing `usd6` (1e6) from HyperCore perp margin back to `recipient`.
     function withdrawMargin(uint64 usd6, address recipient) external;
+
+    /// @notice Forwards any `token` that has bridged back to the lane on the EVM to `recipient`.
+    function claimWithdrawn(address token, address recipient) external returns (uint256 amount);
+
+    /// @notice Recovery for USDC left in the lane's HyperCore spot balance by a failed async
+    /// step: moves `usd6` to perp margin (`toPerp`) or bridges it back to the EVM.
+    function moveSpot(uint64 usd6, bool toPerp) external;
 }
 
 /// @notice Optional async receipt callback implemented by strategies when paired with an

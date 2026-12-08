@@ -34,6 +34,10 @@ interface IIndexYieldVault {
         returns (uint256 assets, uint256 rewardPaid);
 
     function accrue() external returns (uint256 accrued);
+    function harvest(uint256 maxShares, bytes calldata strategyData)
+        external
+        returns (uint256 sharesHarvested, uint256 outputReceived, uint256 keeperPaid);
+
     function harvest(bytes calldata strategyData)
         external
         returns (uint256 sharesHarvested, uint256 outputReceived, uint256 keeperPaid);

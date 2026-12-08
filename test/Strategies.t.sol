@@ -22,7 +22,8 @@ import {
     MockL1BlockPrecompile,
     MockSpotBalancePrecompile,
     MockUint64Precompile,
-    MockVaultEquityPrecompile
+    MockVaultEquityPrecompile,
+    MockWithdrawablePrecompile
 } from "./mocks/MockHyperCorePrecompiles.sol";
 import { MockIndexPool, MockIndexPoolFactory } from "./mocks/MockIndexPool.sol";
 
@@ -62,6 +63,9 @@ contract StrategiesTest is Test {
         vm.etch(
             HyperCorePrecompiles.DELEGATOR_SUMMARY,
             address(new MockDelegatorSummaryPrecompile()).code
+        );
+        vm.etch(
+            HyperCorePrecompiles.WITHDRAWABLE, address(new MockWithdrawablePrecompile()).code
         );
         vm.etch(HyperCorePrecompiles.MARK_PX, address(new MockUint64Precompile()).code);
         vm.etch(HyperCorePrecompiles.ORACLE_PX, address(new MockUint64Precompile()).code);
@@ -237,9 +241,13 @@ contract StrategiesTest is Test {
         assertEq(writer.actionCount(), 1);
         _assertSpotOrderAction(writer.actionAt(0), address(strat));
 
-        // Simulate unfilled quote remaining on HyperCore -> permissionless retrySpotOrder()
+        // Simulate unfilled quote remaining on HyperCore -> permissionless retrySpotOrder(),
+        // but only once the first order has had time to settle
         MockSpotBalancePrecompile(HyperCorePrecompiles.SPOT_BALANCE)
             .setSpotBalance(address(strat), 0, 5_000e8, 0, 0);
+        vm.expectRevert(CoreWriterAccumulationStrategy.OrderInFlight.selector);
+        strat.retrySpotOrder();
+        MockL1BlockPrecompile(HyperCorePrecompiles.L1_BLOCK_NUMBER).setBlockNum(111);
         (uint64 retryPx, uint64 retrySz) = strat.retrySpotOrder();
         assertEq(retryPx, 50_50000000);
         assertGt(retrySz, 98e8);
@@ -253,11 +261,20 @@ contract StrategiesTest is Test {
 
         // Curator requests HyperCore spotSend unwind
         vm.prank(curator);
-        strat.requestCoreWithdraw(100e8, address(0));
+        strat.bridgeToEvm(100e8);
         assertEq(writer.actionAt(2).actionId, CoreWriterLib.ACTION_SPOT_SEND);
 
         // Bridged WHYPE arrives in strategy -> Alice redeems receipts pro-rata
         whype.mint(address(strat), 180e18);
+        // While $5,000 is still on HyperCore her receipts are worth more than has bridged
+        // back; a full burn for a partial payout is refused rather than shortchanged.
+        vm.prank(alice);
+        vm.expectPartialRevert(CoreWriterAccumulationStrategy.InsufficientSettlement.selector);
+        strat.redeemReceipts(aliceReceipts, alice);
+
+        // Once the whole position is back on the EVM the same burn pays her full share
+        MockSpotBalancePrecompile(HyperCorePrecompiles.SPOT_BALANCE)
+            .setSpotBalance(address(strat), 0, 0, 0, 0);
         vm.prank(alice);
         uint256 whypePaid = strat.redeemReceipts(aliceReceipts, alice);
         assertGt(whypePaid, 150e18);
@@ -300,8 +317,10 @@ contract StrategiesTest is Test {
         (, uint256 receipts1,) = v.harvest("");
 
         MockCoreWriter writer = MockCoreWriter(CoreWriterLib.CORE_WRITER);
-        assertEq(writer.actionCount(), 1);
-        MockCoreWriter.RecordedAction memory act1 = writer.actionAt(0);
+        // Bridged USDC lands in spot: class transfer to perp first, then the vault deposit
+        assertEq(writer.actionCount(), 2);
+        assertEq(writer.actionAt(0).actionId, CoreWriterLib.ACTION_USD_CLASS_TRANSFER);
+        MockCoreWriter.RecordedAction memory act1 = writer.actionAt(1);
         assertEq(act1.actionId, CoreWriterLib.ACTION_VAULT_TRANSFER);
         (address targetVault, bool isDep, uint64 usd6) =
             abi.decode(act1.payload, (address, bool, uint64));
@@ -350,47 +369,62 @@ contract StrategiesTest is Test {
         // 200 HYPE * $50 = $10,000
         assertEq(strat.liveCoreValueUsd(), 10_000e18);
 
-        // Curator initiates stakingWithdraw (action 5)
-        vm.prank(curator);
-        strat.requestCoreWithdraw(100e8, address(0));
-        assertEq(writer.actionAt(2).actionId, CoreWriterLib.ACTION_STAKING_WITHDRAW);
+        // Curator undelegates, then withdraws from staking once that has settled
+        vm.startPrank(curator);
+        strat.requestCoreWithdraw(100e8);
+        assertEq(writer.actionAt(2).actionId, CoreWriterLib.ACTION_TOKEN_DELEGATE);
+        strat.finalizeCoreWithdraw(100e8);
+        assertEq(writer.actionAt(3).actionId, CoreWriterLib.ACTION_STAKING_WITHDRAW);
+        vm.stopPrank();
     }
 
     function _deployCoreStrat(CoreWriterAccumulationStrategy.CoreMode mode)
         internal
         returns (CoreWriterAccumulationStrategy)
     {
-        bool isStaking =
-            mode == CoreWriterAccumulationStrategy.CoreMode.STAKING_DELEGATE;
-        CoreWriterAccumulationStrategy.CoreConfig memory cfg =
-            CoreWriterAccumulationStrategy.CoreConfig({
-                receiptName: "Core Receipt",
-                receiptSymbol: "cRCPT",
-                indexPool: address(mainPool),
-                oracle: oracle,
-                maxSlippageBps: 150,
-                curator: curator,
-                fundingToken: isStaking ? address(whype) : address(usdc),
-                settlementToken: isStaking
-                    ? address(whype)
-                    : (mode == CoreWriterAccumulationStrategy.CoreMode.SPOT_ORDER
-                            ? address(whype)
-                            : address(usdc)),
-                coreBridgeTarget: bridgeAddr,
-                mode: mode,
-                coreOrderAsset: 10_107,
-                coreQuoteToken: 0,
-                coreTargetToken: 150,
-                targetAssetEvm: address(whype),
-                coreVault: hlpVault,
-                coreValidator: validator,
-                maxOrderPremiumBps: 100,
-                coreWriter: address(0),
-                spotBalanceTarget: address(0),
-                vaultEquityTarget: address(0),
-                delegatorSummaryTarget: address(0),
-                l1BlockTarget: address(0)
-            });
-        return new CoreWriterAccumulationStrategy(cfg);
+        return new CoreWriterAccumulationStrategy(_coreConfig(mode));
+    }
+
+    function _coreConfig(CoreWriterAccumulationStrategy.CoreMode mode)
+        internal
+        view
+        returns (CoreWriterAccumulationStrategy.CoreConfig memory)
+    {
+        bool isStaking = mode == CoreWriterAccumulationStrategy.CoreMode.STAKING_DELEGATE;
+        return CoreWriterAccumulationStrategy.CoreConfig({
+            receiptName: "Core Receipt",
+            receiptSymbol: "cRCPT",
+            indexPool: address(mainPool),
+            oracle: oracle,
+            maxSlippageBps: 150,
+            curator: curator,
+            fundingToken: isStaking ? address(whype) : address(usdc),
+            settlementToken: isStaking
+                ? address(whype)
+                : (mode == CoreWriterAccumulationStrategy.CoreMode.SPOT_ORDER
+                        ? address(whype)
+                        : address(usdc)),
+            coreBridgeTarget: bridgeAddr,
+            mode: mode,
+            coreOrderAsset: 10_107,
+            coreQuoteToken: isStaking ? 150 : 0,
+            coreTargetToken: 150,
+            targetAssetEvm: address(whype),
+            coreVault: hlpVault,
+            coreValidator: validator,
+            maxOrderPremiumBps: 100,
+            coreWriter: address(0),
+            spotBalanceTarget: address(0),
+            vaultEquityTarget: address(0),
+            delegatorSummaryTarget: address(0),
+            l1BlockTarget: address(0),
+            withdrawableTarget: address(0),
+            coreSettlementBridge: address(0),
+            coreQuoteWeiDecimals: 8,
+            coreTargetWeiDecimals: 8,
+            targetSzDecimals: 2,
+            inFlightL1Blocks: 10,
+            fundingIsWrappedNative: false
+        });
     }
 }

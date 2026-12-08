@@ -78,25 +78,28 @@ contract MorphoVaultLendingStrategy is BaseAccumulationStrategy {
         uint256 keeperMinShares;
         if (strategyData.length != 0) keeperMinShares = abi.decode(strategyData, (uint256));
 
-        (address[] memory tokens,) = _exitIndexPool(yieldShares);
-        (uint256 intermediateOut, uint256 convertedUsd) =
-            _swapBasketOnPool(indexPool, tokens, bridgeToken);
+        (address[] memory tokens, uint256[] memory received) = _exitIndexPool(yieldShares);
+        (uint256 intermediateOut, uint256 swappedOut, uint256 convertedUsd) =
+            _swapBasketOnPool(indexPool, tokens, received, bridgeToken);
+        if (intermediateOut == 0) revert NothingConverted();
 
         uint256 assetOut;
         if (targetPool == address(0)) {
             assetOut = intermediateOut;
+            _enforceSwapFloor(convertedUsd, lendingAsset, swappedOut);
         } else {
-            if (intermediateOut == 0) revert NothingConverted();
+            // Everything goes through the second hop, so the floor covers the whole basket.
+            convertedUsd += oracle.valueUsd(bridgeToken, intermediateOut - swappedOut);
             assetOut = _swapExactIn(targetPool, bridgeToken, lendingAsset, intermediateOut);
+            _enforceOracleFloor(convertedUsd, lendingAsset, assetOut);
         }
-
-        _enforceOracleFloor(convertedUsd, lendingAsset, assetOut);
 
         lendingAsset.safeApproveWithRetry(address(lendingVault), assetOut);
         vaultSharesOut =
             ERC8021Lib.depositVault(address(lendingVault), assetOut, vault, _builderSuffix);
         lendingAsset.safeApprove(address(lendingVault), 0);
 
+        if (vaultSharesOut == 0) revert NothingConverted();
         if (vaultSharesOut < keeperMinShares) {
             revert OracleSlippage(vaultSharesOut, keeperMinShares);
         }

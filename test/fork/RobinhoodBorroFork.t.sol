@@ -196,9 +196,10 @@ contract RobinhoodBorroForkTest is Test {
             .postAskWithStock(SPY_FEED, expiry, strike, 1e18, 5e6);
         vm.stopPrank();
 
-        // Harvest index yield -> buy the LIVE Borro SPY Call option!
+        // Harvest index yield, then the curator (this contract) buys the LIVE Borro SPY Call
         pool.setGrowthIndex(1.1e18);
-        vault.harvest(abi.encode(orderId, uint128(1e18)));
+        vault.harvest("");
+        strat.buyAsk(orderId, 1e18);
 
         bytes32 sid = IBorroOptionsDesk(OPTIONS_DESK).seriesIdOf(SPY_FEED, expiry, strike, true);
         assertEq(IBorroOptionsDesk(OPTIONS_DESK).balanceOf(address(strat), uint256(sid)), 1e18);

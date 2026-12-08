@@ -82,12 +82,14 @@ library HyperCorePrecompiles {
         return abi.decode(data, (uint64));
     }
 
+    /// @dev HyperCore takes `(uint32 perpDexIndex, address user)`; index 0 is the main perp dex.
+    /// The one-argument form is rejected by the live precompile.
     function accountMarginSummary(address target, address user)
         internal
         view
         returns (AccountMarginSummary memory)
     {
-        bytes memory data = _read(target, abi.encode(user), 128);
+        bytes memory data = _read(target, abi.encode(uint32(0), user), 128);
         return abi.decode(data, (AccountMarginSummary));
     }
 

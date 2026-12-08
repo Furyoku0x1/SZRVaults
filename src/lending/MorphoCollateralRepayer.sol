@@ -33,6 +33,9 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
         uint16 keeperBountyBps;
         uint256 minYieldShares;
         uint256 lastGrowthIndex;
+        /// Collateral that has been posted since the last checkpoint. Collateral added later
+        /// has earned nothing yet and must not be harvested as growth.
+        uint256 lastCollateral;
     }
 
     uint256 public constant MIN_POOL_SUPPLY = 1e12;
@@ -59,6 +62,11 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
     error BelowMinYield();
     error OracleSlippage(uint256 actual, uint256 minimum);
     error NothingConverted();
+    error ZeroCollateral();
+    error SwapRefused(address token);
+
+    /// Largest refused swap leg, in 1e18 USD, handed back to the borrower instead of reverting.
+    uint256 internal constant MAX_RETURNED_USD = 1e18;
 
     event CollateralRepayConfigured(
         address indexed borrower,
@@ -122,6 +130,11 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
         if (!ok) revert PoolNotReady();
 
         bytes32 id = keccak256(abi.encode(marketParams));
+        (,, uint128 collateral) = morpho.position(id, msg.sender);
+        if (collateral == 0) revert ZeroCollateral();
+        // Re-configuring never moves the baseline backwards.
+        uint256 previous = configs[msg.sender][id].lastGrowthIndex;
+        if (previous > idx) idx = previous;
         configs[msg.sender][id] = CollateralConfig({
             active: true,
             oracle: oracle,
@@ -129,7 +142,8 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
             maxSlippageBps: maxSlippageBps,
             keeperBountyBps: keeperBountyBps,
             minYieldShares: minYieldShares,
-            lastGrowthIndex: idx
+            lastGrowthIndex: idx,
+            lastCollateral: collateral
         });
         emit CollateralRepayConfigured(
             msg.sender, id, marketParams.collateralToken, overflowVault, idx
@@ -162,7 +176,8 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
         (bool ok, uint256 current) = _safeReadGrowthIndex(marketParams.collateralToken);
         if (!ok) return 0;
         if (current <= cfg.lastGrowthIndex) return 0;
-        return uint256(collateral).fullMulDiv(current - cfg.lastGrowthIndex, current);
+        return _yieldBase(collateral, cfg.lastCollateral)
+            .fullMulDiv(current - cfg.lastGrowthIndex, current);
     }
 
     /// @notice Permissionless keeper entrypoint. Withdraws only `growthIndex()` excess collateral
@@ -183,17 +198,20 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
         if (!ok) revert PoolNotReady();
         if (current <= cfg.lastGrowthIndex) revert NoGrowth();
 
-        yieldShares = uint256(collateral).fullMulDiv(current - cfg.lastGrowthIndex, current);
+        yieldShares = _yieldBase(collateral, cfg.lastCollateral)
+            .fullMulDiv(current - cfg.lastGrowthIndex, current);
         if (yieldShares == 0) revert NoGrowth();
         if (yieldShares < cfg.minYieldShares) revert BelowMinYield();
 
         cfg.lastGrowthIndex = current;
+        cfg.lastCollateral = uint256(collateral) - yieldShares;
         morpho.withdrawCollateral(marketParams, yieldShares, borrower, address(this));
 
         uint256 loanOut = _convertSharesToLoan(
             marketParams.collateralToken,
             marketParams.loanToken,
             yieldShares,
+            borrower,
             cfg.oracle,
             cfg.maxSlippageBps
         );
@@ -209,37 +227,70 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
         );
     }
 
+    function _yieldBase(uint256 collateral, uint256 lastCollateral)
+        internal
+        pure
+        returns (uint256)
+    {
+        return collateral < lastCollateral ? collateral : lastCollateral;
+    }
+
     function _convertSharesToLoan(
         address indexPool,
         address loanToken,
         uint256 yieldShares,
+        address borrower,
         IHyperCoreOracle oracle,
         uint16 maxSlippageBps
     ) internal returns (uint256 loanOut) {
         address[] memory tokens = IIndexPool(indexPool).tokens();
         uint256[] memory exited = _exitExact(indexPool, tokens, yieldShares);
 
-        uint256 convertedUsd;
+        uint256 swappedOut;
+        uint256 swappedUsd;
         for (uint256 index; index < tokens.length; index++) {
-            uint256 amt = exited[index];
-            if (amt == 0) continue;
+            if (exited[index] == 0) continue;
             if (tokens[index] == loanToken) {
-                loanOut += amt;
-                convertedUsd += oracle.valueUsd(loanToken, amt);
+                loanOut += exited[index];
                 continue;
             }
-            (bool swapped, uint256 got) = _trySwap(indexPool, tokens[index], loanToken, amt);
-            if (!swapped) continue;
-            loanOut += got;
-            convertedUsd += oracle.valueUsd(tokens[index], amt);
+            (uint256 got, uint256 usd) =
+                _swapLeg(indexPool, tokens[index], loanToken, exited[index], borrower, oracle);
+            swappedOut += got;
+            swappedUsd += usd;
         }
+        loanOut += swappedOut;
+        if (loanOut == 0) revert NothingConverted();
 
-        if (convertedUsd == 0) revert NothingConverted();
-        uint256 px = oracle.priceUsd(loanToken);
-        uint8 dec = ICollateralToken(loanToken).decimals();
-        uint256 expected = convertedUsd.fullMulDiv(10 ** dec, px);
+        // The floor covers swapped legs only; the in-kind loan leg would otherwise pad it.
+        if (swappedUsd == 0) return loanOut;
+        uint256 expected = swappedUsd.fullMulDiv(
+            10 ** ICollateralToken(loanToken).decimals(), oracle.priceUsd(loanToken)
+        );
         uint256 minimum = expected * (10_000 - maxSlippageBps) / 10_000;
-        if (loanOut < minimum) revert OracleSlippage(loanOut, minimum);
+        if (swappedOut < minimum) revert OracleSlippage(swappedOut, minimum);
+    }
+
+    /// @dev Swaps one exited leg into `loanToken`. A leg the pool refuses is still the
+    /// borrower's, so it is handed back rather than left in this contract.
+    function _swapLeg(
+        address pool,
+        address token,
+        address loanToken,
+        uint256 amount,
+        address borrower,
+        IHyperCoreOracle oracle
+    ) internal returns (uint256 got, uint256 usd) {
+        bool swapped;
+        (swapped, got) = _trySwap(pool, token, loanToken, amount);
+        usd = oracle.valueUsd(token, amount);
+        if (!swapped) {
+            // Collateral was already withdrawn for this leg; returning a real amount unswapped
+            // would lower the position's health without repaying anything.
+            if (usd >= MAX_RETURNED_USD) revert SwapRefused(token);
+            token.safeTransfer(borrower, amount);
+            return (0, 0);
+        }
     }
 
     function _exitExact(address pool, address[] memory tokens, uint256 shares)

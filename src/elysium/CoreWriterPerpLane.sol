@@ -32,6 +32,7 @@ contract CoreWriterPerpLane is IPerpExecutionLane, ReentrancyGuard {
         bytes32 indexed intentId, uint32 asset, bool isBuy, uint64 sz, uint64 px
     );
     event MarginWithdrawRequested(uint64 usd6, address indexed recipient);
+    event SpotMoved(uint64 usd6, bool toPerp);
 
     constructor(address coreWriter_, address coreBridgeTarget_, uint64 coreUsdcToken_) {
         if (coreBridgeTarget_ == address(0)) revert ZeroAddress();
@@ -66,7 +67,10 @@ contract CoreWriterPerpLane is IPerpExecutionLane, ReentrancyGuard {
         if (fundingToken == address(0)) revert ZeroAddress();
         if (amount == 0) revert ZeroAmount();
         if (usd6 == 0) revert ZeroAmount();
-        fundingToken.safeTransferFrom(msg.sender, coreBridgeTarget, amount);
+        // HyperCore credits the `from` of the bridge transfer, so it must be this lane (the
+        // perp account), not the strategy.
+        fundingToken.safeTransferFrom(msg.sender, address(this), amount);
+        fundingToken.safeTransfer(coreBridgeTarget, amount);
         CoreWriterLib.send(coreWriter, CoreWriterLib.encodeUsdClassTransfer(usd6, true));
         emit MarginDeposited(fundingToken, amount, usd6);
     }
@@ -103,5 +107,33 @@ contract CoreWriterPerpLane is IPerpExecutionLane, ReentrancyGuard {
             coreWriter, CoreWriterLib.encodeSpotSend(coreBridgeTarget, coreUsdcToken, spotWei)
         );
         emit MarginWithdrawRequested(usd6, recipient);
+    }
+
+    /// @inheritdoc IPerpExecutionLane
+    /// @dev A HyperCore `spotSend` to the bridge credits the sender on the EVM, which is this
+    /// lane, so withdrawn margin lands here and is forwarded on request.
+    function claimWithdrawn(address token, address recipient)
+        external
+        nonReentrant
+        onlyStrategy
+        returns (uint256 amount)
+    {
+        if (recipient == address(0)) revert ZeroAddress();
+        amount = token.balanceOf(address(this));
+        if (amount != 0) token.safeTransfer(recipient, amount);
+    }
+
+    /// @inheritdoc IPerpExecutionLane
+    function moveSpot(uint64 usd6, bool toPerp) external nonReentrant onlyStrategy {
+        if (usd6 == 0) revert ZeroAmount();
+        if (toPerp) {
+            CoreWriterLib.send(coreWriter, CoreWriterLib.encodeUsdClassTransfer(usd6, true));
+        } else {
+            CoreWriterLib.send(
+                coreWriter,
+                CoreWriterLib.encodeSpotSend(coreBridgeTarget, coreUsdcToken, usd6 * 100)
+            );
+        }
+        emit SpotMoved(usd6, toPerp);
     }
 }

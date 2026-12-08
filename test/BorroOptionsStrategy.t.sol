@@ -235,10 +235,12 @@ contract BorroOptionsStrategyTest is Test {
         uint64 expiry = uint64(block.timestamp + 7 days);
         uint256 orderId = _postCallAsk(expiry, 630e8, 200e18, 15e6);
 
-        // Harvest 10% index growth (~$5,454 USDG) & immediately buy 200 call units ($3,000)
+        // Harvest 10% index growth (~$5,454 USDG); the curator then buys 200 call units ($3,000)
         pool.setGrowthIndex(1.1e18);
         vm.prank(keeper);
-        v.harvest(abi.encode(orderId, uint128(200e18)));
+        v.harvest("");
+        vm.prank(curator);
+        strat.buyAsk(orderId, 200e18);
 
         bytes32 sid = desk.seriesIdOf(address(spyFeed), expiry, 630e8, true);
         assertEq(desk.balanceOf(address(strat), uint256(sid)), 200e18);
@@ -277,8 +279,11 @@ contract BorroOptionsStrategyTest is Test {
         vm.prank(keeper);
         v.harvest("");
 
-        // Permissionless buyAsk
+        // A keeper cannot spend the budget; the curator picks the ask
         vm.prank(keeper);
+        vm.expectRevert(BorroOptionsStrategy.NotCurator.selector);
+        strat.buyAsk(orderId, 100e18);
+        vm.prank(curator);
         strat.buyAsk(orderId, 100e18);
 
         bytes32 sid = desk.seriesIdOf(address(spyFeed), expiry, 550e8, false);
@@ -311,21 +316,25 @@ contract BorroOptionsStrategyTest is Test {
         // 1. Overpriced ask: $40/unit (> 5% of $600 = $30)
         uint256 priceyId = _postCallAsk(expiry, 630e8, 10e18, 40e6);
         vm.expectRevert(BorroOptionsStrategy.PremiumTooHigh.selector);
+        vm.prank(curator);
         strat.buyAsk(priceyId, 10e18);
 
         // 2. Strike out of bounds: $750 (> 115% of $600 = $690)
         uint256 badStrikeId = _postCallAsk(expiry, 750e8, 10e18, 10e6);
         vm.expectRevert(BorroOptionsStrategy.StrikeOutOfBounds.selector);
+        vm.prank(curator);
         strat.buyAsk(badStrikeId, 10e18);
 
         // 3. Expiry too soon (< 1 day buffer)
         uint256 soonId = _postCallAsk(uint64(block.timestamp + 1 hours), 630e8, 10e18, 10e6);
         vm.expectRevert(BorroOptionsStrategy.ExpiryOutOfBounds.selector);
+        vm.prank(curator);
         strat.buyAsk(soonId, 10e18);
 
         // 4. Wrong option side (put on a call vault)
         uint256 putId = _postPutAsk(expiry, 630e8, 10e18, 10e6);
         vm.expectRevert(BorroOptionsStrategy.InvalidOrder.selector);
+        vm.prank(curator);
         strat.buyAsk(putId, 10e18);
     }
 

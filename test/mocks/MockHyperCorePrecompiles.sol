@@ -60,7 +60,8 @@ contract MockMarginSummaryPrecompile {
     }
 
     fallback(bytes calldata input) external returns (bytes memory) {
-        address user = abi.decode(input, (address));
+        // The live precompile takes (perpDexIndex, user); a bare address reverts on chain.
+        (, address user) = abi.decode(input, (uint32, address));
         return abi.encode(summaries[user]);
     }
 }

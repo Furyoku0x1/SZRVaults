@@ -90,6 +90,8 @@ contract MorphoVaultRepayer is ReentrancyGuard {
         string memory builderCode_
     ) {
         if (address(morpho_) == address(0)) revert ZeroAddress();
+        // Without a factory any contract could pose as a vault and report fake rewards.
+        if (address(vaultFactory_) == address(0)) revert ZeroAddress();
         morpho = morpho_;
         vaultFactory = vaultFactory_;
         _builderSuffix = ERC8021Lib.encodeSuffix(builderCode_);
@@ -250,8 +252,11 @@ contract MorphoVaultRepayer is ReentrancyGuard {
 
         uint256 sharesNeeded = IMorphoVault(shareToken).previewWithdraw(debtAssets);
         uint256 toRedeem = sharesNeeded < netShares ? sharesNeeded : netShares;
-        uint256 loanReceived =
-            IMorphoVault(shareToken).redeem(toRedeem, address(this), address(this));
+        // The share token comes from the vault's strategy, which anyone can deploy, so count
+        // what arrived rather than what `redeem` reports.
+        uint256 loanBefore = mp.loanToken.balanceOf(address(this));
+        IMorphoVault(shareToken).redeem(toRedeem, address(this), address(this));
+        uint256 loanReceived = mp.loanToken.balanceOf(address(this)) - loanBefore;
         uint256 unusedShares = netShares - toRedeem;
         if (unusedShares != 0) shareToken.safeTransfer(user, unusedShares);
 
@@ -329,7 +334,11 @@ contract MorphoVaultRepayer is ReentrancyGuard {
     function _syncAndSettle(address vault, address user) internal {
         VaultPool storage pool = pools[vault];
         if (pool.totalStaked != 0) {
-            uint256 claimed = IIndexYieldVault(vault).claim();
+            // Credit what actually arrived, not what the vault reports.
+            address rewardTok = IIndexYieldVault(vault).outputToken();
+            uint256 before = rewardTok.balanceOf(address(this));
+            IIndexYieldVault(vault).claim();
+            uint256 claimed = rewardTok.balanceOf(address(this)) - before;
             if (claimed != 0) {
                 pool.accRewardPerShare += claimed.fullMulDiv(ACC_SCALE, pool.totalStaked);
             }
@@ -343,9 +352,7 @@ contract MorphoVaultRepayer is ReentrancyGuard {
 
     function _verifyVault(address vault) internal view {
         if (vault == address(0)) revert ZeroAddress();
-        if (address(vaultFactory) != address(0)) {
-            if (!vaultFactory.isVault(vault)) revert UnknownVault();
-        }
+        if (!vaultFactory.isVault(vault)) revert UnknownVault();
     }
 
     function _checkRewardCompatibility(address vault, address loanToken)

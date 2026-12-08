@@ -91,6 +91,33 @@ library CoreWriterLib {
         return _pack(ACTION_CANCEL_BY_CLOID, abi.encode(asset, cloid));
     }
 
+    /// @notice Rounds a 1e8-scaled size down to the asset's lot (`10^-szDecimals`).
+    /// @dev Callers validate `szDecimals <= 8`.
+    function quantizeSz(uint256 rawSz, uint8 szDecimals) internal pure returns (uint256) {
+        uint256 lot = 10 ** (8 - szDecimals);
+        return rawSz / lot * lot;
+    }
+
+    /// @notice Rounds a 1e8-scaled price to HyperCore's tick rules: at most 5 significant
+    /// figures and at most `maxDecimals - szDecimals` decimals (`maxDecimals` is 6 for perps,
+    /// 8 for spot). Callers validate `szDecimals <= maxDecimals <= 8`.
+    function quantizePx(uint256 rawPx, uint8 szDecimals, uint8 maxDecimals, bool roundUp)
+        internal
+        pure
+        returns (uint256 px)
+    {
+        uint256 step = 10 ** (8 - (maxDecimals - szDecimals));
+        uint256 sigStep = 1;
+        for (uint256 rest = rawPx; rest >= 100_000; rest /= 10) {
+            sigStep *= 10;
+        }
+        if (sigStep > step) step = sigStep;
+        px = rawPx / step * step;
+        if (roundUp) {
+            if (px != rawPx) px += step;
+        }
+    }
+
     function send(address writer, bytes memory action) internal {
         ICoreWriter(writer).sendRawAction(action);
     }

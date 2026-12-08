@@ -57,18 +57,21 @@ contract IndexPoolAccumulationStrategy is BaseAccumulationStrategy {
         uint256 keeperMinOut;
         if (strategyData.length != 0) keeperMinOut = abi.decode(strategyData, (uint256));
 
-        (address[] memory tokens,) = _exitIndexPool(yieldShares);
-        (uint256 intermediateOut, uint256 convertedUsd) =
-            _swapBasketOnPool(indexPool, tokens, bridgeToken);
+        (address[] memory tokens, uint256[] memory received) = _exitIndexPool(yieldShares);
+        (uint256 intermediateOut, uint256 swappedOut, uint256 convertedUsd) =
+            _swapBasketOnPool(indexPool, tokens, received, bridgeToken);
+        if (intermediateOut == 0) revert NothingConverted();
 
         if (targetPool == address(0)) {
             outputAmount = intermediateOut;
+            _enforceSwapFloor(convertedUsd, targetToken, swappedOut);
         } else {
-            if (intermediateOut == 0) revert NothingConverted();
+            // Everything goes through the second hop, so the floor covers the whole basket.
+            convertedUsd += oracle.valueUsd(bridgeToken, intermediateOut - swappedOut);
             outputAmount = _swapExactIn(targetPool, bridgeToken, targetToken, intermediateOut);
+            _enforceOracleFloor(convertedUsd, targetToken, outputAmount);
         }
-
-        _enforceOracleFloor(convertedUsd, targetToken, outputAmount);
+        if (outputAmount == 0) revert NothingConverted();
         if (outputAmount < keeperMinOut) revert OracleSlippage(outputAmount, keeperMinOut);
 
         targetToken.safeTransfer(vault, outputAmount);

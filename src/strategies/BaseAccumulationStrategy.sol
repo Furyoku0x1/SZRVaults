@@ -28,6 +28,8 @@ abstract contract BaseAccumulationStrategy is IYieldStrategy, ReentrancyGuard {
     address public immutable deployer;
 
     address public vault;
+    /// Harvest dust per token whose swap the pool refused, retried on the next harvest.
+    mapping(address token => uint256) public carried;
 
     error ZeroAddress();
     error InvalidSlippage();
@@ -37,6 +39,10 @@ abstract contract BaseAccumulationStrategy is IYieldStrategy, ReentrancyGuard {
     error ZeroAmount();
     error OracleSlippage(uint256 actual, uint256 minimum);
     error NothingConverted();
+    error SwapRefused(address token);
+
+    /// Largest refused swap leg, in 1e18 USD, that is carried forward instead of reverting.
+    uint256 internal constant MAX_CARRIED_USD = 1e18;
 
     event VaultBound(address indexed vault);
 
@@ -87,28 +93,53 @@ abstract contract BaseAccumulationStrategy is IYieldStrategy, ReentrancyGuard {
         }
     }
 
-    /// @dev Converts all pool tokens into `quoteToken` via `indexPool`, skipping only dust below
-    /// the pool's minimum trade size (which remains in the strategy for subsequent harvests).
-    function _swapBasketOnPool(address pool, address[] memory tokens, address quoteToken)
-        internal
-        returns (uint256 quoteReceived, uint256 convertedUsd)
-    {
-        uint256 initialQuote = quoteToken.balanceOf(address(this));
-        if (initialQuote != 0) {
-            quoteReceived = initialQuote;
-            convertedUsd = oracle.valueUsd(quoteToken, initialQuote);
-        }
+    /// @dev Converts this harvest's exited tokens into `quoteToken` via `pool`. Only the amounts
+    /// in `received` (plus dust carried from earlier harvests) are touched, so balances the
+    /// strategy holds for other purposes never enter the swap or the slippage check.
+    /// @return quoteTotal Quote received from the exit plus all swap proceeds.
+    /// @return swappedOut Swap proceeds only.
+    /// @return swappedUsd Oracle USD value of the tokens that were swapped.
+    function _swapBasketOnPool(
+        address pool,
+        address[] memory tokens,
+        uint256[] memory received,
+        address quoteToken
+    ) internal returns (uint256 quoteTotal, uint256 swappedOut, uint256 swappedUsd) {
         uint256 count = tokens.length;
         for (uint256 index; index < count; index++) {
             address token = tokens[index];
-            if (token == quoteToken) continue;
-            uint256 amount = token.balanceOf(address(this));
+            if (token == quoteToken) {
+                quoteTotal += received[index];
+                continue;
+            }
+            uint256 amount = received[index] + carried[token];
             if (amount == 0) continue;
             (bool swapped, uint256 outAmount) = _trySwapExactIn(pool, token, quoteToken, amount);
-            if (!swapped) continue;
-            quoteReceived += outAmount;
-            convertedUsd += oracle.valueUsd(token, amount);
+            if (!swapped) {
+                // Only dust may wait for a later harvest. A real amount the pool refuses
+                // (swap or outflow limit hit) would pile up and never clear, so the harvest
+                // fails and the keeper retries with fewer shares.
+                if (oracle.valueUsd(token, amount) >= MAX_CARRIED_USD) {
+                    revert SwapRefused(token);
+                }
+                carried[token] = amount;
+                continue;
+            }
+            carried[token] = 0;
+            swappedOut += outAmount;
+            swappedUsd += oracle.valueUsd(token, amount);
         }
+        quoteTotal += swappedOut;
+    }
+
+    /// @dev Oracle floor for a direct conversion: applies to the swapped legs only, so the
+    /// unswapped quote leg cannot loosen it.
+    function _enforceSwapFloor(uint256 swappedUsd, address quoteToken, uint256 swappedOut)
+        internal
+        view
+    {
+        if (swappedUsd == 0) return;
+        _enforceOracleFloor(swappedUsd, quoteToken, swappedOut);
     }
 
     /// @dev Swaps `amountIn` of `tokenIn` for `tokenOut` on an `IndexPool`, clearing approval
@@ -157,9 +188,18 @@ abstract contract BaseAccumulationStrategy is IYieldStrategy, ReentrancyGuard {
         view
         returns (uint256)
     {
+        return _minOutputFromUsd(usdWad, targetToken, maxSlippageBps);
+    }
+
+    /// @dev Raw `targetToken` units worth `usdWad` at the oracle price, less `slippageBps`.
+    function _minOutputFromUsd(uint256 usdWad, address targetToken, uint256 slippageBps)
+        internal
+        view
+        returns (uint256)
+    {
         uint256 targetPx = oracle.priceUsd(targetToken);
         uint8 decimals = IStrategyToken(targetToken).decimals();
         uint256 expected = usdWad.fullMulDiv(10 ** decimals, targetPx);
-        return expected * (10_000 - maxSlippageBps) / 10_000;
+        return expected * (10_000 - slippageBps) / 10_000;
     }
 }

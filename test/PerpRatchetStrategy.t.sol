@@ -108,6 +108,7 @@ contract PerpRatchetStrategyTest is Test {
             spotSwapPool: rewardTok == address(usdc) ? address(0) : address(pool),
             perpAsset: HYPE_PERP,
             perpPriceDecimals: 4,
+            perpSzDecimals: 2,
             isLong: isLong,
             minLeverageBps: 26_000, // 2.6x triggers profit ratchet
             targetLeverageBps: 30_000, // 3.0x target
@@ -236,9 +237,10 @@ contract PerpRatchetStrategyTest is Test {
         // Needed equity at 3.0x = $1,100 => excess = $200 skim.
         MockMarginSummaryPrecompile(HyperCorePrecompiles.ACCOUNT_MARGIN_SUMMARY)
             .setSummary(address(lane), 1_300e6, 1_100e6, 3_300e6, 1_300e6);
-        // Step 1: only $50 withdrawable -> strategy emits reduceOnly PROFIT_TRIM to free $150
+        // Step 1: only $5 withdrawable (below the $10 minimum skim) -> a small reduceOnly
+        // PROFIT_TRIM frees margin. Anything at or above the minimum is withdrawn directly.
         MockWithdrawablePrecompile(HyperCorePrecompiles.WITHDRAWABLE)
-            .setWithdrawable(address(lane), 50e6);
+            .setWithdrawable(address(lane), 5e6);
 
         vm.warp(block.timestamp + 30);
         PerpRatchetStrategy.ActionKind step1 = strategy.rebalance();

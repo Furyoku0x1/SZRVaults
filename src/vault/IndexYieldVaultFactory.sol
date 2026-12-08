@@ -36,8 +36,13 @@ contract IndexYieldVaultFactory {
         isVault[vault] = true;
         allVaults.push(vault);
         vaultsByPool[cfg.indexPool].push(vault);
-        address outputToken = IYieldStrategy(cfg.strategy).outputToken();
-        emit VaultCreated(vault, cfg.indexPool, cfg.strategy, outputToken, cfg.curator);
+        emit VaultCreated(
+            vault,
+            cfg.indexPool,
+            cfg.strategy,
+            IndexYieldVault(vault).outputToken(),
+            cfg.curator
+        );
     }
 
     function vaultCount() external view returns (uint256) {

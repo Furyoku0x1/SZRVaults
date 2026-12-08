@@ -1,0 +1,30 @@
+[profile.default]
+src = "src"
+out = "out"
+libs = ["lib"]
+solc_version = "0.8.30"
+optimizer = true
+optimizer_runs = 200
+ast = true
+dynamic_test_linking = false
+via_ir = false
+evm_version = "cancun"
+auto_detect_remappings = false
+remappings = [
+    "solady/=lib/solady/src/",
+    "forge-std/=lib/forge-std/src/",
+]
+code_size_limit = 131072
+
+[profile.default.fuzz]
+runs = 256
+
+[profile.default.invariant]
+runs = 64
+depth = 64
+fail_on_revert = true
+
+[fmt]
+line_length = 96
+tab_width = 4
+bracket_spacing = true

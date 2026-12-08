@@ -4,6 +4,7 @@ pragma solidity 0.8.30;
 import { Test } from "forge-std/Test.sol";
 import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
 import { IMorpho } from "../src/interfaces/IMorpho.sol";
+import { ERC8021Lib } from "../src/lending/ERC8021Lib.sol";
 import { MorphoCollateralRepayer } from "../src/lending/MorphoCollateralRepayer.sol";
 import {
     IRepayerVaultFactory,
@@ -79,8 +80,8 @@ contract MorphoBorroTest is Test {
         bSpy = new MockMorphoVault(address(spy), "Borro SPY", "bSPY");
 
         vaultRepayer =
-            new MorphoVaultRepayer(morpho, IRepayerVaultFactory(address(vaultFactory)));
-        colRepayer = new MorphoCollateralRepayer(morpho, poolFactory);
+            new MorphoVaultRepayer(morpho, IRepayerVaultFactory(address(vaultFactory)), "");
+        colRepayer = new MorphoCollateralRepayer(morpho, poolFactory, "");
 
         pool.transfer(curator, 20_000e18);
         pool.transfer(alice, 100_000e18);
@@ -103,7 +104,7 @@ contract MorphoBorroTest is Test {
 
     function test_morphoVaultLendingStrategyCompoundsIntoBorroBusdg() public {
         MorphoVaultLendingStrategy strat = new MorphoVaultLendingStrategy(
-            address(pool), oracle, 100, bUsdg, address(0), address(0)
+            address(pool), oracle, 100, bUsdg, address(0), address(0), ""
         );
         IndexYieldVault v = _createAndSeedVault(address(strat));
 
@@ -130,7 +131,7 @@ contract MorphoBorroTest is Test {
 
     function test_morphoVaultLendingRespectsDepositCapAndOracleSlippage() public {
         MorphoVaultLendingStrategy strat = new MorphoVaultLendingStrategy(
-            address(pool), oracle, 100, bSpy, address(0), address(0)
+            address(pool), oracle, 100, bSpy, address(0), address(0), ""
         );
         IndexYieldVault v = _createAndSeedVault(address(strat));
         pool.setGrowthIndex(1.1e18);
@@ -201,7 +202,7 @@ contract MorphoBorroTest is Test {
     function test_vaultRepayerComposesWithMorphoLendingVaultShares() public {
         // Vault accumulates yield-bearing bUSDG directly!
         MorphoVaultLendingStrategy strat = new MorphoVaultLendingStrategy(
-            address(pool), oracle, 100, bUsdg, address(0), address(0)
+            address(pool), oracle, 100, bUsdg, address(0), address(0), ""
         );
         IndexYieldVault v = _createAndSeedVault(address(strat));
 
@@ -311,6 +312,61 @@ contract MorphoBorroTest is Test {
         assertGe(uint256(remCol).mulWad(nextIdx) + 10, 10_000e18);
         assertEq(usdg.balanceOf(address(colRepayer)), 0);
         assertEq(usdg.allowance(address(colRepayer), address(morpho)), 0);
+    }
+
+    function test_longbowERC8021BuilderSuffixAppendedOnDepositAndRepay() public {
+        // Exact official Longbow vector: "ABC1234" -> 0x4142433132333407018021...8021
+        bytes memory expected = hex"41424331323334070180218021802180218021802180218021";
+        MorphoVaultLendingStrategy strat = new MorphoVaultLendingStrategy(
+            address(pool), oracle, 100, bUsdg, address(0), address(0), "ABC1234"
+        );
+        assertEq(strat.builderSuffix(), expected);
+
+        IndexYieldVault v = _createAndSeedVault(address(strat));
+        pool.setGrowthIndex(1.1e18);
+        vm.prank(keeper);
+        v.harvest("");
+        _assertEndsWith(bUsdg.lastDepositCalldata(), expected);
+
+        // Repayer with Longbow builder code appends ERC-8021 to BOTH Morpho repay & overflow vault
+        MorphoVaultRepayer lbRepayer = new MorphoVaultRepayer(
+            morpho, IRepayerVaultFactory(address(vaultFactory)), "ABC1234"
+        );
+        IndexPoolAccumulationStrategy rawStrat = new IndexPoolAccumulationStrategy(
+            address(pool), oracle, 100, address(usdg), address(0), address(0)
+        );
+        IndexYieldVault rawVault = _createAndSeedVault(address(rawStrat));
+        IMorpho.MarketParams memory mp = _setupMorphoLoan(bob, address(bSpy), 1_500e6);
+
+        vm.startPrank(bob);
+        pool.approve(address(rawVault), 9_000e18);
+        uint256 bShares = rawVault.deposit(9_000e18, bob);
+        lbRepayer.configure(address(rawVault), mp, bob, address(bUsdg), 0);
+        rawVault.approve(address(lbRepayer), bShares);
+        lbRepayer.stake(address(rawVault), bShares);
+        vm.stopPrank();
+
+        pool.setGrowthIndex(1.21e18);
+        rawVault.harvest("");
+        vm.warp(block.timestamp + 1 days);
+        lbRepayer.repayFor(address(rawVault), bob);
+
+        _assertEndsWith(morpho.lastRepayCalldata(), expected);
+        _assertEndsWith(bUsdg.lastDepositCalldata(), expected);
+
+        // Invalid builder code lengths / characters revert cleanly
+        vm.expectRevert(ERC8021Lib.InvalidBuilderCode.selector);
+        new MorphoVaultRepayer(morpho, IRepayerVaultFactory(address(vaultFactory)), "AB");
+        vm.expectRevert(ERC8021Lib.InvalidBuilderCode.selector);
+        new MorphoVaultRepayer(morpho, IRepayerVaultFactory(address(vaultFactory)), "BAD CODE!");
+    }
+
+    function _assertEndsWith(bytes memory full, bytes memory suffix) internal pure {
+        assertGe(full.length, suffix.length);
+        uint256 start = full.length - suffix.length;
+        for (uint256 i; i < suffix.length; i++) {
+            assertEq(full[start + i], suffix[i]);
+        }
     }
 
     function _createAndSeedVault(address strat) internal returns (IndexYieldVault v) {

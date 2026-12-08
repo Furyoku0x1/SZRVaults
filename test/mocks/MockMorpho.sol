@@ -41,6 +41,7 @@ contract MockMorphoVault is ERC20, IMorphoVault {
     string internal vaultName;
     string internal vaultSymbol;
     uint256 public cap = type(uint256).max;
+    bytes public lastDepositCalldata;
 
     constructor(address asset_, string memory name_, string memory symbol_) {
         asset = asset_;
@@ -82,6 +83,7 @@ contract MockMorphoVault is ERC20, IMorphoVault {
     }
 
     function deposit(uint256 assets, address receiver) external returns (uint256 shares) {
+        lastDepositCalldata = msg.data;
         if (totalAssets() + assets > cap) revert("cap");
         shares = previewDeposit(assets);
         asset.safeTransferFrom(msg.sender, address(this), assets);
@@ -137,6 +139,7 @@ contract MockMorpho is IMorpho {
     mapping(bytes32 id => MarketState) internal markets;
     mapping(bytes32 id => mapping(address user => PositionState)) internal posMap;
     mapping(address authorizer => mapping(address authorized => bool)) public isAuthorized;
+    bytes public lastRepayCalldata;
 
     error Unauthorized();
     error InvalidInput();
@@ -215,6 +218,7 @@ contract MockMorpho is IMorpho {
         address onBehalf,
         bytes memory
     ) external returns (uint256 assetsRepaid, uint256 sharesRepaid) {
+        lastRepayCalldata = msg.data;
         bytes32 id = keccak256(abi.encode(mp));
         MarketState storage m = markets[id];
         if (assets > 0) {

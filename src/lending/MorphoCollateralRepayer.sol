@@ -8,6 +8,7 @@ import { IHyperCoreOracle } from "../interfaces/IHyperCoreOracle.sol";
 import { IIndexPool } from "../interfaces/IIndexPool.sol";
 import { IIndexPoolFactory } from "../interfaces/IIndexPoolFactory.sol";
 import { IMorpho, IMorphoVault } from "../interfaces/IMorpho.sol";
+import { ERC8021Lib } from "./ERC8021Lib.sol";
 
 interface ICollateralToken {
     function decimals() external view returns (uint8);
@@ -42,6 +43,7 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
 
     IMorpho public immutable morpho;
     IIndexPoolFactory public immutable indexPoolFactory;
+    bytes private _builderSuffix;
 
     mapping(address borrower => mapping(bytes32 marketId => CollateralConfig)) internal configs;
 
@@ -76,11 +78,22 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
         uint256 keeperPaid
     );
 
-    constructor(IMorpho morpho_, IIndexPoolFactory indexPoolFactory_) {
+    constructor(
+        IMorpho morpho_,
+        IIndexPoolFactory indexPoolFactory_,
+        string memory builderCode_
+    ) {
         if (address(morpho_) == address(0)) revert ZeroAddress();
         if (address(indexPoolFactory_) == address(0)) revert ZeroAddress();
         morpho = morpho_;
         indexPoolFactory = indexPoolFactory_;
+        _builderSuffix = ERC8021Lib.encodeSuffix(builderCode_);
+    }
+
+    /// @notice Returns the ERC-8021 builder attribution suffix appended to Morpho repays and
+    /// Longbow/Morpho overflow deposits (empty when disabled).
+    function builderSuffix() external view returns (bytes memory) {
+        return _builderSuffix;
     }
 
     /// @notice Enables automatic `growthIndex()` collateral harvesting for `msg.sender` on a
@@ -276,6 +289,7 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
         bytes32 id = keccak256(abi.encode(mp));
         (, uint128 borrowShares,) = morpho.position(id, borrower);
 
+        bytes memory suffix = _builderSuffix;
         if (borrowShares != 0) {
             (,, uint128 totalBorrowAssets, uint128 totalBorrowShares,,) = morpho.market(id);
             uint256 debtAssets = uint256(borrowShares)
@@ -285,11 +299,14 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
                 );
             if (available >= debtAssets) {
                 mp.loanToken.safeApproveWithRetry(address(morpho), debtAssets);
-                (debtRepaid,) = morpho.repay(mp, 0, borrowShares, borrower, "");
+                (debtRepaid,) = ERC8021Lib.repayMorpho(
+                    address(morpho), mp, 0, borrowShares, borrower, suffix
+                );
                 mp.loanToken.safeApprove(address(morpho), 0);
             } else {
                 mp.loanToken.safeApproveWithRetry(address(morpho), available);
-                (debtRepaid,) = morpho.repay(mp, available, 0, borrower, "");
+                (debtRepaid,) =
+                    ERC8021Lib.repayMorpho(address(morpho), mp, available, 0, borrower, suffix);
                 mp.loanToken.safeApprove(address(morpho), 0);
             }
         }
@@ -299,14 +316,12 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
 
         if (overflowVault != address(0)) {
             mp.loanToken.safeApproveWithRetry(overflowVault, surplus);
-            // Morpho Vault V2 (including Borro vaults) returns 0 for `maxDeposit` by design, so
-            // attempt `deposit` directly and fall back to transferring raw `loanToken` if capped.
-            try IMorphoVault(overflowVault).deposit(surplus, borrower) returns (uint256) {
-                mp.loanToken.safeApprove(overflowVault, 0);
-                return (debtRepaid, surplus);
-            } catch {
-                mp.loanToken.safeApprove(overflowVault, 0);
-            }
+            // Morpho Vault V2 (including Borro & Longbow vaults) may return 0 for `maxDeposit`,
+            // so attempt `deposit` directly (with optional ERC-8021 suffix) and fall back cleanly.
+            (bool deposited,) =
+                ERC8021Lib.tryDepositVault(overflowVault, surplus, borrower, suffix);
+            mp.loanToken.safeApprove(overflowVault, 0);
+            if (deposited) return (debtRepaid, surplus);
         }
         mp.loanToken.safeTransfer(borrower, surplus);
         return (debtRepaid, 0);

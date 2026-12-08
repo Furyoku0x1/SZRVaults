@@ -38,6 +38,9 @@ contract RobinhoodBorroForkTest is Test {
     address internal constant SPY = 0x117cc2133c37B721F49dE2A7a74833232B3B4C0C;
     address internal constant BORRO_BUSDG = 0xF8e0ab443098c0738489B5BAFFbd32A1341F2289;
     address internal constant BORRO_BSPY = 0xC3ED4a5A7dB4102F4Ed37Af26ef0d3f21e2360c1;
+    address internal constant LONGBOW_CORE_USDG = 0x026df18fbd2A7639089D0a16293383ec687A5Ca1;
+    address internal constant LONGBOW_FRONTIER_USDG =
+        0x65dC90cd3a0BCDE967c8AE6019d6790b616E78F7;
     address internal constant SPY_FEED = 0x319724394D3A0e3669269846abE664Cd621f9f6A;
     address internal constant BORRO_SPY_USDG_ORACLE =
         0xac6E0472981877dcebb1527E417b5CB6133721b3;
@@ -71,7 +74,7 @@ contract RobinhoodBorroForkTest is Test {
         // 4. Alice deposits into the vault and stakes in MorphoVaultRepayer -> live bUSDG
         pool.transfer(alice, 9_000e18);
         MorphoVaultRepayer repayer = new MorphoVaultRepayer(
-            IMorpho(MORPHO), IRepayerVaultFactory(address(vaultFactory))
+            IMorpho(MORPHO), IRepayerVaultFactory(address(vaultFactory)), ""
         );
         vm.startPrank(alice);
         pool.approve(address(vault), 9_000e18);
@@ -121,7 +124,7 @@ contract RobinhoodBorroForkTest is Test {
         vaultFactory = new IndexYieldVaultFactory(poolFactory);
 
         MorphoVaultLendingStrategy strat = new MorphoVaultLendingStrategy(
-            address(pool), oracle, 150, IMorphoVault(BORRO_BUSDG), address(0), address(0)
+            address(pool), oracle, 150, IMorphoVault(BORRO_BUSDG), address(0), address(0), ""
         );
         IndexYieldVault.Config memory cfg = IndexYieldVault.Config({
             name: "Borro bUSDG Yield Vault",
@@ -199,6 +202,84 @@ contract RobinhoodBorroForkTest is Test {
 
         bytes32 sid = IBorroOptionsDesk(OPTIONS_DESK).seriesIdOf(SPY_FEED, expiry, strike, true);
         assertEq(IBorroOptionsDesk(OPTIONS_DESK).balanceOf(address(strat), uint256(sid)), 1e18);
+    }
+
+    function test_robinhoodLongbowCoreAndFrontierWithBuilderCodeFork() public {
+        string memory rpc = vm.envOr("ROBINHOOD_RPC_URL", string(""));
+        if (bytes(rpc).length == 0) {
+            vm.skip(true);
+            return;
+        }
+        vm.createSelectFork(rpc);
+        assertEq(block.chainid, 4_663);
+
+        ChainlinkOracle oracle = new ChainlinkOracle(address(this));
+        oracle.setFixedFeed(USDG, 1e18);
+        oracle.setFeed(SPY, SPY_FEED, 7 days);
+        uint256 spyPx = oracle.priceUsd(SPY);
+
+        (MockIndexPool pool, IndexYieldVaultFactory vf) = _deployLivePoolAndFactory(spyPx);
+        // Harvest into LIVE Longbow Core USDG (lbcoreUSDG) with ERC-8021 builder code "SAZARE"
+        MorphoVaultLendingStrategy strat = new MorphoVaultLendingStrategy(
+            address(pool),
+            oracle,
+            150,
+            IMorphoVault(LONGBOW_CORE_USDG),
+            address(0),
+            address(0),
+            "SAZARE"
+        );
+        IndexYieldVault vault =
+            _deploySeededVault(pool, vf, address(strat), "Longbow Core Vault");
+
+        // Open a live Morpho Blue loan and auto-repay with Longbow Frontier USDG overflow!
+        address alice = address(0xA11CE);
+        IMorpho.MarketParams memory mp = _openLiveBorroLoan(alice, 40e6);
+        pool.transfer(alice, 9_000e18);
+        MorphoVaultRepayer repayer = new MorphoVaultRepayer(
+            IMorpho(MORPHO), IRepayerVaultFactory(address(vf)), "SAZARE"
+        );
+        vm.startPrank(alice);
+        pool.approve(address(vault), 9_000e18);
+        uint256 vShares = vault.deposit(9_000e18, alice);
+        repayer.configure(address(vault), mp, alice, LONGBOW_FRONTIER_USDG, 50);
+        vault.approve(address(repayer), vShares);
+        repayer.stake(address(vault), vShares);
+        vm.stopPrank();
+
+        pool.setGrowthIndex(1.1e18);
+        (, uint256 lbCoreShares,) = vault.harvest("");
+        assertGt(lbCoreShares, 0);
+
+        vm.warp(block.timestamp + 1 days);
+        (uint256 repaid,,) = repayer.repayFor(address(vault), alice);
+        (, uint128 remBorrow,) = IMorpho(MORPHO).position(keccak256(abi.encode(mp)), alice);
+        assertEq(remBorrow, 0);
+        assertGe(repaid, 40e6);
+        assertGt(LONGBOW_CORE_USDG.balanceOf(alice), 0);
+    }
+
+    function _deploySeededVault(
+        MockIndexPool pool,
+        IndexYieldVaultFactory vf,
+        address strat,
+        string memory label
+    ) internal returns (IndexYieldVault vault) {
+        IndexYieldVault.Config memory cfg = IndexYieldVault.Config({
+            name: label,
+            symbol: "svLB",
+            indexPool: address(pool),
+            strategy: strat,
+            curator: address(this),
+            rewardPeriod: 1 days,
+            feeBps: 0,
+            keeperBountyBps: 0,
+            minHarvestShares: 1e14
+        });
+        vault = IndexYieldVault(vf.createVault(cfg));
+        MorphoVaultLendingStrategy(strat).bindVault(address(vault));
+        pool.approve(address(vault), 1_000e18);
+        vault.seed(1_000e18, address(this));
     }
 
     function _deployLivePoolAndFactory(uint256 spyPx)

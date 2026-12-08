@@ -6,6 +6,7 @@ import { ReentrancyGuard } from "solady/utils/ReentrancyGuard.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
 import { IIndexYieldVault } from "../interfaces/IIndexYieldVault.sol";
 import { IMorpho, IMorphoVault } from "../interfaces/IMorpho.sol";
+import { ERC8021Lib } from "./ERC8021Lib.sol";
 
 interface IRepayerVaultFactory {
     function isVault(address vault) external view returns (bool);
@@ -45,6 +46,7 @@ contract MorphoVaultRepayer is ReentrancyGuard {
 
     IMorpho public immutable morpho;
     IRepayerVaultFactory public immutable vaultFactory;
+    bytes private _builderSuffix;
 
     mapping(address vault => VaultPool) public pools;
     mapping(address vault => mapping(address user => UserPosition)) internal positions;
@@ -82,10 +84,21 @@ contract MorphoVaultRepayer is ReentrancyGuard {
         uint256 keeperPaid
     );
 
-    constructor(IMorpho morpho_, IRepayerVaultFactory vaultFactory_) {
+    constructor(
+        IMorpho morpho_,
+        IRepayerVaultFactory vaultFactory_,
+        string memory builderCode_
+    ) {
         if (address(morpho_) == address(0)) revert ZeroAddress();
         morpho = morpho_;
         vaultFactory = vaultFactory_;
+        _builderSuffix = ERC8021Lib.encodeSuffix(builderCode_);
+    }
+
+    /// @notice Returns the ERC-8021 builder attribution suffix appended to Morpho repays and
+    /// Longbow/Morpho overflow deposits (empty when disabled).
+    function builderSuffix() external view returns (bytes memory) {
+        return _builderSuffix;
     }
 
     /// @notice Configures the Morpho / Borro market to repay with accrued yield from `vault`, and
@@ -266,14 +279,11 @@ contract MorphoVaultRepayer is ReentrancyGuard {
         address ov = pos.overflowVault;
         if (ov != address(0)) {
             mp.loanToken.safeApproveWithRetry(ov, surplus);
-            // Morpho Vault V2 (including Borro vaults) returns 0 for `maxDeposit` by design, so
-            // attempt `deposit` directly and fall back to transferring raw `loanToken` if capped.
-            try IMorphoVault(ov).deposit(surplus, user) returns (uint256) {
-                mp.loanToken.safeApprove(ov, 0);
-                return (debtRepaid, surplus, 0);
-            } catch {
-                mp.loanToken.safeApprove(ov, 0);
-            }
+            // Morpho Vault V2 (including Borro & Longbow vaults) may return 0 for `maxDeposit`,
+            // so attempt `deposit` directly (with optional ERC-8021 suffix) and fall back cleanly.
+            (bool deposited,) = ERC8021Lib.tryDepositVault(ov, surplus, user, _builderSuffix);
+            mp.loanToken.safeApprove(ov, 0);
+            if (deposited) return (debtRepaid, surplus, 0);
         }
         mp.loanToken.safeTransfer(user, surplus);
         return (debtRepaid, 0, surplus);
@@ -286,14 +296,17 @@ contract MorphoVaultRepayer is ReentrancyGuard {
         uint256 debtAssets,
         uint256 available
     ) internal returns (uint256 repaid) {
+        bytes memory suffix = _builderSuffix;
         if (available >= debtAssets) {
             mp.loanToken.safeApproveWithRetry(address(morpho), debtAssets);
-            (repaid,) = morpho.repay(mp, 0, borrowShares, borrower, "");
+            (repaid,) = ERC8021Lib.repayMorpho(
+                address(morpho), mp, 0, borrowShares, borrower, suffix
+            );
             mp.loanToken.safeApprove(address(morpho), 0);
             return repaid;
         }
         mp.loanToken.safeApproveWithRetry(address(morpho), available);
-        (repaid,) = morpho.repay(mp, available, 0, borrower, "");
+        (repaid,) = ERC8021Lib.repayMorpho(address(morpho), mp, available, 0, borrower, suffix);
         mp.loanToken.safeApprove(address(morpho), 0);
     }
 

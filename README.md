@@ -53,6 +53,11 @@ Spec: [docs/specs/index-yield-vaults.md](docs/specs/index-yield-vaults.md).
   Morpho `setAuthorization` collateral-growth repayment) with automatic overflow into a
   lending vault once debt hits zero (spec:
   [docs/specs/morpho-borro-lending-repay.md](docs/specs/morpho-borro-lending-repay.md)).
+- **`src/strategies/BorroOptionsStrategy.sol`** — Yield-funded weekly stock calls and
+  protective puts on Borro `OptionsDesk` (`0x198f...99fe`), enforcing immutable strike, expiry,
+  and max-premium guardrails and streaming ITM payouts (`bSPY`/`bNVDA` shares or `USDG`/
+  `steakUSDG`) back to `IndexYieldVault` depositors (spec:
+  [docs/specs/borro-options-strategy.md](docs/specs/borro-options-strategy.md)).
 
 ## Verify
 

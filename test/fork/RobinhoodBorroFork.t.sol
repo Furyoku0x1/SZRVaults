@@ -3,18 +3,30 @@ pragma solidity 0.8.30;
 
 import { Test } from "forge-std/Test.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
+import { IBorroOptionsDesk } from "../../src/interfaces/IBorroOptionsDesk.sol";
 import { IMorpho, IMorphoVault } from "../../src/interfaces/IMorpho.sol";
 import {
     IRepayerVaultFactory,
     MorphoVaultRepayer
 } from "../../src/lending/MorphoVaultRepayer.sol";
 import { ChainlinkOracle } from "../../src/oracles/ChainlinkOracle.sol";
+import { BorroOptionsStrategy } from "../../src/strategies/BorroOptionsStrategy.sol";
 import {
     MorphoVaultLendingStrategy
 } from "../../src/strategies/MorphoVaultLendingStrategy.sol";
 import { IndexYieldVault } from "../../src/vault/IndexYieldVault.sol";
 import { IndexYieldVaultFactory } from "../../src/vault/IndexYieldVaultFactory.sol";
 import { MockIndexPool, MockIndexPoolFactory } from "../mocks/MockIndexPool.sol";
+
+interface ILiveOptionsDeskWriter {
+    function postAskWithStock(
+        address feed,
+        uint64 expiry,
+        uint128 strike,
+        uint128 units,
+        uint128 premium
+    ) external returns (uint256 orderId);
+}
 
 /// @notice Live fork rehearsal on Robinhood Chain (`chain ID 4663`) against Borro Markets
 /// (`https://borro.markets/`) and Morpho Blue, gated on `ROBINHOOD_RPC_URL`.
@@ -30,6 +42,7 @@ contract RobinhoodBorroForkTest is Test {
     address internal constant BORRO_SPY_USDG_ORACLE =
         0xac6E0472981877dcebb1527E417b5CB6133721b3;
     address internal constant ADAPTIVE_IRM = 0x2BD3d5965B26B51814AC95127B2b80dD6CcC0fa1;
+    address internal constant OPTIONS_DESK = 0x198f8c5b5452eEa09A7b65bc0005B097546099fe;
 
     function test_robinhoodBorroLendingAndSelfRepayFork() public {
         string memory rpc = vm.envOr("ROBINHOOD_RPC_URL", string(""));
@@ -147,5 +160,107 @@ contract RobinhoodBorroForkTest is Test {
         IMorpho(MORPHO).supplyCollateral(mp, bSpyShares, alice, "");
         IMorpho(MORPHO).borrow(mp, borrowUsdg, 0, alice, alice);
         vm.stopPrank();
+    }
+
+    function test_robinhoodBorroOptionsDeskLiveFork() public {
+        string memory rpc = vm.envOr("ROBINHOOD_RPC_URL", string(""));
+        if (bytes(rpc).length == 0) {
+            vm.skip(true);
+            return;
+        }
+        vm.createSelectFork(rpc);
+        assertEq(block.chainid, 4_663);
+
+        ChainlinkOracle oracle = new ChainlinkOracle(address(this));
+        oracle.setFixedFeed(USDG, 1e18);
+        oracle.setFeed(SPY, SPY_FEED, 7 days);
+        uint256 spyPx = oracle.priceUsd(SPY);
+
+        (MockIndexPool pool, IndexYieldVaultFactory vf) = _deployLivePoolAndFactory(spyPx);
+        (BorroOptionsStrategy strat, IndexYieldVault vault) =
+            _deployLiveOptionsVault(pool, vf, oracle);
+
+        // Writer posts a live 1-week ~5% OTM SPY Call ask on live Borro OptionsDesk
+        uint64 expiry =
+            IBorroOptionsDesk(OPTIONS_DESK).expiryAfter(uint64(block.timestamp + 2 days));
+        // Round ~105% of spot8 to STRIKE_TICK (2.5e7 = $0.25)
+        uint128 strike = uint128(((spyPx / 1e10) * 105 / 100 / 2.5e7) * 2.5e7);
+        address writer = address(0x5E11);
+        deal(SPY, writer, 1e18);
+        vm.startPrank(writer);
+        SPY.safeApproveWithRetry(OPTIONS_DESK, 1e18);
+        uint256 orderId = ILiveOptionsDeskWriter(OPTIONS_DESK)
+            .postAskWithStock(SPY_FEED, expiry, strike, 1e18, 5e6);
+        vm.stopPrank();
+
+        // Harvest index yield -> buy the LIVE Borro SPY Call option!
+        pool.setGrowthIndex(1.1e18);
+        vault.harvest(abi.encode(orderId, uint128(1e18)));
+
+        bytes32 sid = IBorroOptionsDesk(OPTIONS_DESK).seriesIdOf(SPY_FEED, expiry, strike, true);
+        assertEq(IBorroOptionsDesk(OPTIONS_DESK).balanceOf(address(strat), uint256(sid)), 1e18);
+    }
+
+    function _deployLivePoolAndFactory(uint256 spyPx)
+        internal
+        returns (MockIndexPool pool, IndexYieldVaultFactory vf)
+    {
+        address[] memory toks = new address[](2);
+        toks[0] = USDG;
+        toks[1] = SPY;
+        uint256[] memory wts = new uint256[](2);
+        wts[0] = 0.5e18;
+        wts[1] = 0.5e18;
+        uint256[] memory bals = new uint256[](2);
+        bals[0] = 100 * spyPx / 1e12;
+        bals[1] = 100e18;
+        pool = new MockIndexPool(toks, wts, bals, 1_000_000e18, 3e15);
+        deal(USDG, address(pool), bals[0]);
+        deal(SPY, address(pool), bals[1]);
+        pool.setRefPrice(USDG, 1e18);
+        pool.setRefPrice(SPY, spyPx);
+        MockIndexPoolFactory pf = new MockIndexPoolFactory();
+        pf.registerPool(address(pool), true);
+        vf = new IndexYieldVaultFactory(pf);
+    }
+
+    function _deployLiveOptionsVault(
+        MockIndexPool pool,
+        IndexYieldVaultFactory vf,
+        ChainlinkOracle oracle
+    ) internal returns (BorroOptionsStrategy strat, IndexYieldVault vault) {
+        BorroOptionsStrategy.OptionsConfig memory cfg = BorroOptionsStrategy.OptionsConfig({
+            indexPool: address(pool),
+            oracle: oracle,
+            maxSlippageBps: 150,
+            curator: address(this),
+            optionsDesk: IBorroOptionsDesk(OPTIONS_DESK),
+            stockFeed: SPY_FEED,
+            feedMaxAge: 7 days,
+            isCall: true,
+            payoutAsShares: false,
+            minExpiryBuffer: 1 days,
+            maxExpiryHorizon: 21 days,
+            minStrikeBps: 10_000,
+            maxStrikeBps: 11_500,
+            maxPremiumBps: 500,
+            claimBountyBps: 50
+        });
+        strat = new BorroOptionsStrategy(cfg);
+        IndexYieldVault.Config memory vCfg = IndexYieldVault.Config({
+            name: "Borro SPY Call Yield Vault",
+            symbol: "sySPYCall",
+            indexPool: address(pool),
+            strategy: address(strat),
+            curator: address(this),
+            rewardPeriod: 1 days,
+            feeBps: 0,
+            keeperBountyBps: 0,
+            minHarvestShares: 1e14
+        });
+        vault = IndexYieldVault(vf.createVault(vCfg));
+        strat.bindVault(address(vault));
+        pool.approve(address(vault), 10_000e18);
+        vault.seed(10_000e18, address(this));
     }
 }

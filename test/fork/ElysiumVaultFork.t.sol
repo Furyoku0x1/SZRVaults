@@ -9,16 +9,16 @@ import {
 } from "../../src/strategies/IndexPoolAccumulationStrategy.sol";
 import { IndexYieldVault } from "../../src/vault/IndexYieldVault.sol";
 import { IndexYieldVaultFactory } from "../../src/vault/IndexYieldVaultFactory.sol";
-import { MockUint64Precompile } from "../mocks/MockHyperCorePrecompiles.sol";
 import { MockIndexPool, MockIndexPoolFactory } from "../mocks/MockIndexPool.sol";
 
 /// @notice Rehearsal fork test against Elysium (`chain ID 99901`), gated on `ELYSIUM_RPC_URL`.
-/// @dev Skips cleanly when `ELYSIUM_RPC_URL` is unset. Uses live Elysium `WHYPE` and `USDC`
-/// token contracts from `~/SZR/docs/specs/elysium-launch.md` together with shim precompile
-/// targets (until native Elysium HyperCore precompiles activate).
+/// @dev Skips cleanly when `ELYSIUM_RPC_URL` is unset. Uses live Elysium `WHYPE`, `USDC`, and
+/// live Protos soft precompile (`spotPx` / `oraclePx`) reads on mainnet.
 contract ElysiumVaultForkTest is Test {
     address internal constant ELYSIUM_WHYPE = 0xbA876237B0F021A6c6D852d6c26E107997cC5E81;
     address internal constant ELYSIUM_USDC = 0xb47c4C8F73F009CC0C0d3f92B388d13E293F0B65;
+    address internal constant PROTOS_ORACLE_PX = 0x76eF0814190aE2fbF5AE4af980Ef3B6491000807;
+    address internal constant PROTOS_SPOT_PX = 0xDc2C2fCc1477D3a0bd04d6833F47a35ADA000808;
 
     function test_elysiumForkVaultAndOracleRehearsal() public {
         string memory rpc = vm.envOr("ELYSIUM_RPC_URL", string(""));
@@ -29,18 +29,17 @@ contract ElysiumVaultForkTest is Test {
         vm.createSelectFork(rpc);
         assertEq(block.chainid, 99_901);
 
-        MockUint64Precompile shimSpot = new MockUint64Precompile();
-        shimSpot.setPrice(107, 62_500_000); // $62.50 WHYPE
-
         HyperCoreOracle oracle = new HyperCoreOracle(
             address(this),
             HyperCorePrecompiles.MARK_PX,
-            HyperCorePrecompiles.ORACLE_PX,
-            address(shimSpot),
+            PROTOS_ORACLE_PX,
+            PROTOS_SPOT_PX,
             HyperCorePrecompiles.BBO
         );
         oracle.setFixedFeed(ELYSIUM_USDC, 1e18);
         oracle.setFeed(ELYSIUM_WHYPE, HyperCoreOracle.FeedKind.SPOT_PX, 107, 6, 0);
+        uint256 liveHypePx = oracle.priceUsd(ELYSIUM_WHYPE);
+        assertGt(liveHypePx, 1e18);
 
         address[] memory toks = new address[](2);
         toks[0] = ELYSIUM_USDC;
@@ -49,14 +48,14 @@ contract ElysiumVaultForkTest is Test {
         wts[0] = 0.5e18;
         wts[1] = 0.5e18;
         uint256[] memory bals = new uint256[](2);
-        bals[0] = 625_000e6;
+        bals[0] = 10_000 * liveHypePx / 1e12;
         bals[1] = 10_000e18;
 
         MockIndexPool pool = new MockIndexPool(toks, wts, bals, 100_000e18, 3e15);
         deal(ELYSIUM_USDC, address(pool), bals[0]);
         deal(ELYSIUM_WHYPE, address(pool), bals[1]);
         pool.setRefPrice(ELYSIUM_USDC, 1e18);
-        pool.setRefPrice(ELYSIUM_WHYPE, 62.5e18);
+        pool.setRefPrice(ELYSIUM_WHYPE, liveHypePx);
 
         MockIndexPoolFactory poolFactory = new MockIndexPoolFactory();
         poolFactory.registerPool(address(pool), true);

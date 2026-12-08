@@ -9,12 +9,39 @@ library HyperCorePrecompiles {
     address internal constant POSITION = 0x0000000000000000000000000000000000000800;
     address internal constant SPOT_BALANCE = 0x0000000000000000000000000000000000000801;
     address internal constant VAULT_EQUITY = 0x0000000000000000000000000000000000000802;
+    address internal constant WITHDRAWABLE = 0x0000000000000000000000000000000000000803;
     address internal constant DELEGATOR_SUMMARY = 0x0000000000000000000000000000000000000805;
     address internal constant MARK_PX = 0x0000000000000000000000000000000000000806;
     address internal constant ORACLE_PX = 0x0000000000000000000000000000000000000807;
     address internal constant SPOT_PX = 0x0000000000000000000000000000000000000808;
     address internal constant L1_BLOCK_NUMBER = 0x0000000000000000000000000000000000000809;
+    address internal constant PERP_ASSET_INFO = 0x000000000000000000000000000000000000080a;
     address internal constant BBO = 0x000000000000000000000000000000000000080e;
+    address internal constant ACCOUNT_MARGIN_SUMMARY =
+        0x000000000000000000000000000000000000080F;
+
+    struct Position {
+        int64 szi;
+        uint64 entryNtl;
+        int64 isolatedRawUsd;
+        uint32 leverage;
+        bool isIsolated;
+    }
+
+    struct AccountMarginSummary {
+        int64 accountValue;
+        uint64 marginUsed;
+        uint64 ntlPos;
+        int64 rawUsd;
+    }
+
+    struct PerpAssetInfo {
+        string coin;
+        uint32 marginTableId;
+        uint8 szDecimals;
+        uint8 maxLeverage;
+        bool onlyIsolated;
+    }
 
     struct SpotBalance {
         uint64 total;
@@ -40,6 +67,38 @@ library HyperCorePrecompiles {
     }
 
     error PrecompileCallFailed(address target);
+
+    function position(address target, address user, uint16 perpAsset)
+        internal
+        view
+        returns (Position memory)
+    {
+        bytes memory data = _read(target, abi.encode(user, perpAsset), 160);
+        return abi.decode(data, (Position));
+    }
+
+    function withdrawable(address target, address user) internal view returns (uint64) {
+        bytes memory data = _read(target, abi.encode(user), 32);
+        return abi.decode(data, (uint64));
+    }
+
+    function accountMarginSummary(address target, address user)
+        internal
+        view
+        returns (AccountMarginSummary memory)
+    {
+        bytes memory data = _read(target, abi.encode(user), 128);
+        return abi.decode(data, (AccountMarginSummary));
+    }
+
+    function perpAssetInfo(address target, uint32 perpAsset)
+        internal
+        view
+        returns (PerpAssetInfo memory)
+    {
+        bytes memory data = _read(target, abi.encode(perpAsset), 160);
+        return abi.decode(data, (PerpAssetInfo));
+    }
 
     function markPx(address target, uint32 assetIndex) internal view returns (uint64) {
         bytes memory data = _read(target, abi.encode(assetIndex), 32);

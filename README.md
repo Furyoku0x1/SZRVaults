@@ -30,6 +30,13 @@ Spec: [docs/specs/index-yield-vaults.md](docs/specs/index-yield-vaults.md).
 - **`src/strategies/CoreWriterAccumulationStrategy.sol`** — Asynchronous Elysium / HyperCore
   `CoreWriter` strategy supporting `SPOT_ORDER`, `VAULT_DEPOSIT`, and `STAKING_DELEGATE` modes
   with precompile-valued ERC-20 receipt shares for instant streaming to vault depositors.
+- **`src/strategies/PerpRatchetStrategy.sol`** + **`src/elysium/CoreWriterPerpLane.sol`** —
+  Model C yield-funded principal-safe perpetual ratchet strategy (spec:
+  [docs/specs/perp-ratchet-strategy.md](docs/specs/perp-ratchet-strategy.md)). Uses live
+  HyperCore perp precompiles (`0x0800`, `0x0803`, `0x0806`, `0x0807`, `0x080f`) across four
+  regimes (margin defense, basis-guarded scale-in, emergency deleverage, and automatic profit
+  skimming) behind a swappable `IPerpExecutionLane` interface ready for `ElysiumCoreWriter`,
+  streaming realized profits back to depositors as USDC or Ratchet-to-Spot tokens.
 
 ## Verify
 

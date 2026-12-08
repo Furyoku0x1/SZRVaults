@@ -4,6 +4,67 @@ pragma solidity 0.8.30;
 import { HyperCorePrecompiles } from "../../src/elysium/HyperCorePrecompiles.sol";
 import { ICoreWriter } from "../../src/interfaces/ICoreWriter.sol";
 
+/// @notice Mock for `position` precompile (`0x0800`).
+contract MockPositionPrecompile {
+    mapping(address user => mapping(uint16 asset => HyperCorePrecompiles.Position)) internal
+        positions;
+
+    function setPosition(
+        address user,
+        uint16 asset,
+        int64 szi,
+        uint64 entryNtl,
+        int64 isolatedRawUsd,
+        uint32 leverage,
+        bool isIsolated
+    ) external {
+        positions[user][asset] = HyperCorePrecompiles.Position(
+            szi, entryNtl, isolatedRawUsd, leverage, isIsolated
+        );
+    }
+
+    fallback(bytes calldata input) external returns (bytes memory) {
+        (address user, uint16 asset) = abi.decode(input, (address, uint16));
+        return abi.encode(positions[user][asset]);
+    }
+}
+
+/// @notice Mock for `withdrawable` precompile (`0x0803`).
+contract MockWithdrawablePrecompile {
+    mapping(address user => uint64) public withdrawables;
+
+    function setWithdrawable(address user, uint64 amount) external {
+        withdrawables[user] = amount;
+    }
+
+    fallback(bytes calldata input) external returns (bytes memory) {
+        address user = abi.decode(input, (address));
+        return abi.encode(withdrawables[user]);
+    }
+}
+
+/// @notice Mock for `accountMarginSummary` precompile (`0x080f`).
+contract MockMarginSummaryPrecompile {
+    mapping(address user => HyperCorePrecompiles.AccountMarginSummary) internal summaries;
+
+    function setSummary(
+        address user,
+        int64 accountValue,
+        uint64 marginUsed,
+        uint64 ntlPos,
+        int64 rawUsd
+    ) external {
+        summaries[user] = HyperCorePrecompiles.AccountMarginSummary(
+            accountValue, marginUsed, ntlPos, rawUsd
+        );
+    }
+
+    fallback(bytes calldata input) external returns (bytes memory) {
+        address user = abi.decode(input, (address));
+        return abi.encode(summaries[user]);
+    }
+}
+
 /// @notice Mock for single-uint32-input price precompiles (`0x0806`, `0x0807`, `0x0808`).
 contract MockUint64Precompile {
     mapping(uint32 asset => uint64) public prices;

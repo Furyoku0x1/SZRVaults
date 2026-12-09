@@ -6,7 +6,11 @@ import { CoreWriterLib } from "../src/elysium/CoreWriterLib.sol";
 import { CoreWriterPerpLane } from "../src/elysium/CoreWriterPerpLane.sol";
 import { HyperCoreOracle } from "../src/elysium/HyperCoreOracle.sol";
 import { HyperCorePrecompiles } from "../src/elysium/HyperCorePrecompiles.sol";
-import { IPerpExecutionCallback } from "../src/interfaces/IPerpExecutionLane.sol";
+import {
+    IPerpExecutionCallback,
+    IPerpExecutionLane
+} from "../src/interfaces/IPerpExecutionLane.sol";
+import { ChainlinkOracle } from "../src/oracles/ChainlinkOracle.sol";
 import { PerpRatchetStrategy } from "../src/strategies/PerpRatchetStrategy.sol";
 import { IndexYieldVault } from "../src/vault/IndexYieldVault.sol";
 import { IndexYieldVaultFactory } from "../src/vault/IndexYieldVaultFactory.sol";
@@ -92,11 +96,27 @@ contract PerpRatchetStrategyTest is Test {
         (lane, strategy, vault) = _deployStack(address(whype), true);
     }
 
+    function _coreLaneCfg() internal view returns (CoreWriterPerpLane.CoreLaneConfig memory) {
+        return CoreWriterPerpLane.CoreLaneConfig({
+            coreWriter: address(0),
+            coreBridgeTarget: bridgeAddr,
+            coreUsdcToken: 0,
+            perpPriceDecimals: 4,
+            perpSzDecimals: 2,
+            curator: curator,
+            positionTarget: address(0),
+            withdrawableTarget: address(0),
+            marginSummaryTarget: address(0),
+            markPxTarget: address(0),
+            oraclePxTarget: address(0)
+        });
+    }
+
     function _deployStack(address rewardTok, bool isLong)
         internal
         returns (CoreWriterPerpLane l, PerpRatchetStrategy s, IndexYieldVault v)
     {
-        l = new CoreWriterPerpLane(address(0), bridgeAddr, 0);
+        l = new CoreWriterPerpLane(_coreLaneCfg());
         PerpRatchetStrategy.RatchetConfig memory cfg = PerpRatchetStrategy.RatchetConfig({
             indexPool: address(pool),
             oracle: oracle,
@@ -107,8 +127,6 @@ contract PerpRatchetStrategyTest is Test {
             rewardToken: rewardTok,
             spotSwapPool: rewardTok == address(usdc) ? address(0) : address(pool),
             perpAsset: HYPE_PERP,
-            perpPriceDecimals: 4,
-            perpSzDecimals: 2,
             isLong: isLong,
             minLeverageBps: 26_000, // 2.6x triggers profit ratchet
             targetLeverageBps: 30_000, // 3.0x target
@@ -120,12 +138,7 @@ contract PerpRatchetStrategyTest is Test {
             sweepBountyBps: 50, // 0.5% keeper bounty on profit sweep
             minOrderNotionalUsd6: 15e6,
             minSkimUsd6: 10e6,
-            actionCooldown: 15,
-            positionTarget: address(0),
-            withdrawableTarget: address(0),
-            marginSummaryTarget: address(0),
-            markPxTarget: address(0),
-            oraclePxTarget: address(0)
+            actionCooldown: 15
         });
         s = new PerpRatchetStrategy(cfg);
         l.bindStrategy(address(s));
@@ -359,4 +372,137 @@ contract PerpRatchetStrategyTest is Test {
         assertTrue(plan.kind != PerpRatchetStrategy.ActionKind.PROFIT_WITHDRAW);
         assertTrue(plan.kind != PerpRatchetStrategy.ActionKind.PROFIT_TRIM);
     }
+
+    /// @notice Proves `PerpRatchetStrategy` runs cleanly on any non-Elysium EVM chain using
+    /// `ChainlinkOracle` + a generic EVM `IPerpExecutionLane`, with zero precompiles present.
+    function test_perpRatchetRunsOnGenericEvmChainWithoutPrecompiles() public {
+        MockEvmPerpLane evmLane = new MockEvmPerpLane(50e18, 50e18);
+        ChainlinkOracle evmOracle = new ChainlinkOracle(curator);
+        vm.startPrank(curator);
+        evmOracle.setFixedFeed(address(usdc), 1e18);
+        evmOracle.setFixedFeed(address(whype), 50e18);
+        vm.stopPrank();
+
+        PerpRatchetStrategy.RatchetConfig memory cfg = PerpRatchetStrategy.RatchetConfig({
+            indexPool: address(pool),
+            oracle: evmOracle,
+            maxSlippageBps: 100,
+            curator: curator,
+            lane: evmLane,
+            fundingToken: address(usdc),
+            rewardToken: address(usdc),
+            spotSwapPool: address(0),
+            perpAsset: 1,
+            isLong: true,
+            minLeverageBps: 25_000,
+            targetLeverageBps: 30_000,
+            maxLeverageBps: 40_000,
+            emergencyLeverageBps: 60_000,
+            profitSkimBps: 10_000,
+            maxBasisBps: 100,
+            maxOrderPremiumBps: 100,
+            sweepBountyBps: 0,
+            minOrderNotionalUsd6: 15e6,
+            minSkimUsd6: 10e6,
+            actionCooldown: 15
+        });
+        PerpRatchetStrategy evmStrat = new PerpRatchetStrategy(cfg);
+        IndexYieldVault.Config memory vCfg = IndexYieldVault.Config({
+            name: "EVM Generic Perp Ratchet",
+            symbol: "evPERP",
+            indexPool: address(pool),
+            strategy: address(evmStrat),
+            curator: curator,
+            rewardPeriod: 1 days,
+            feeBps: 0,
+            keeperBountyBps: 0,
+            minHarvestShares: 1e15
+        });
+        IndexYieldVault evmVault = IndexYieldVault(vaultFactory.createVault(vCfg));
+        evmStrat.bindVault(address(evmVault));
+
+        pool.transfer(curator, 1_000e18);
+        vm.startPrank(curator);
+        pool.approve(address(evmVault), 1_000e18);
+        evmVault.seed(1_000e18, curator);
+        vm.stopPrank();
+
+        // Wipe all HyperCore precompile code to prove zero precompile dependency!
+        vm.etch(HyperCorePrecompiles.ACCOUNT_MARGIN_SUMMARY, "");
+        vm.etch(HyperCorePrecompiles.MARK_PX, "");
+        vm.etch(HyperCorePrecompiles.ORACLE_PX, "");
+        vm.etch(HyperCorePrecompiles.WITHDRAWABLE, "");
+        vm.etch(CoreWriterLib.CORE_WRITER, "");
+
+        pool.setGrowthIndex(1.1e18);
+        evmVault.harvest("");
+        assertGt(evmLane.totalDeposited(), 0);
+        assertEq(evmLane.orderCount(), 1);
+    }
+}
+
+/// @notice Minimal non-HyperCore EVM perpetual venue lane proving `PerpRatchetStrategy` needs no
+/// Elysium precompiles on Robinhood Chain, Arbitrum, Base, etc.
+contract MockEvmPerpLane is IPerpExecutionLane {
+    uint256 public markWad;
+    uint256 public oracleWad;
+    uint256 public totalDeposited;
+    uint256 public orderCount;
+
+    constructor(uint256 markWad_, uint256 oracleWad_) {
+        markWad = markWad_;
+        oracleWad = oracleWad_;
+    }
+
+    function perpAccount() external view returns (address) {
+        return address(this);
+    }
+
+    function marginState() external view returns (MarginState memory) {
+        return MarginState({
+            accountValueUsd6: int64(uint64(totalDeposited)),
+            ntlPosUsd6: 0,
+            withdrawableUsd6: uint64(totalDeposited)
+        });
+    }
+
+    function prices(uint32) external view returns (PerpPrices memory) {
+        return PerpPrices({ markPxWad: markWad, oraclePxWad: oracleWad });
+    }
+
+    function livePosition(uint32) external pure returns (PerpPosition memory) {
+        return PerpPosition(0, 0, 0, 0, 0, true);
+    }
+
+    function quoteOrder(uint32, uint256 notionalUsd6, bool, uint16)
+        external
+        view
+        returns (uint64 limitPx, uint64 sz)
+    {
+        limitPx = uint64(markWad / 1e10);
+        sz = uint64((notionalUsd6 * 1e18) / markWad);
+    }
+
+    function depositMargin(address token, uint256 amount, uint64 usd6) external {
+        (bool ok,) = token.call(
+            abi.encodeWithSignature(
+                "transferFrom(address,address,uint256)", msg.sender, address(this), amount
+            )
+        );
+        require(ok);
+        totalDeposited += usd6;
+    }
+
+    function submitOrder(PerpOrder calldata order) external returns (bytes32) {
+        orderCount++;
+        return keccak256(abi.encode(order.cloid, orderCount));
+    }
+
+    function withdrawMargin(uint64, address) external { }
+
+    function claimWithdrawn(address, address) external pure returns (uint256) {
+        return 0;
+    }
+
+    function moveSpot(uint64, bool) external { }
 }

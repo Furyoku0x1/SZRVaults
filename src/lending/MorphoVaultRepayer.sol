@@ -60,6 +60,7 @@ contract MorphoVaultRepayer is ReentrancyGuard {
     error NotConfigured();
     error InsufficientStake();
     error NothingToRepay();
+    error LendingVaultIlliquid();
     error TransferMismatch();
 
     event Configured(
@@ -184,10 +185,22 @@ contract MorphoVaultRepayer is ReentrancyGuard {
     }
 
     /// @notice Permissionless keeper entrypoint. Claims accrued rewards for `user` from `vault`,
-    /// repays their live Morpho/Borro debt, and routes post-payoff surplus into `overflowVault`
-    /// (or directly back to `user`).
+    /// repays their live Morpho/Borro/Longbow debt, and routes post-payoff surplus into
+    /// `overflowVault` (or directly back to `user`).
     function repayFor(address vault, address user)
         external
+        returns (uint256 debtRepaid, uint256 overflowLent, uint256 surplusReturned)
+    {
+        return repayFor(vault, user, type(uint256).max);
+    }
+
+    /// @notice Chunked keeper entrypoint for partial lending-vault liquidity. When the vault's
+    /// `outputToken` is an ERC-4626 lending share (`lbcoreUSDG`, `bUSDG`, etc.) under high
+    /// utilization, redeems at most `maxSharesToRedeem` (further clamped by `maxRedeem` when
+    /// reported non-zero), pays keeper bounty only on shares actually processed, and leaves any
+    /// remaining shares in `pos.accrued` earning lending yield until more liquidity frees up.
+    function repayFor(address vault, address user, uint256 maxSharesToRedeem)
+        public
         nonReentrant
         returns (uint256 debtRepaid, uint256 overflowLent, uint256 surplusReturned)
     {
@@ -197,19 +210,19 @@ contract MorphoVaultRepayer is ReentrancyGuard {
 
         uint256 available = pos.accrued;
         if (available == 0) revert NothingToRepay();
-        pos.accrued = 0;
 
         address rewardTok = IIndexYieldVault(vault).outputToken();
-        uint256 keeperPaid = available * pos.keeperBountyBps / 10_000;
-        if (keeperPaid != 0) rewardTok.safeTransfer(msg.sender, keeperPaid);
-        uint256 netReward = available - keeperPaid;
+        uint256 keeperPaid;
 
         if (pos.rewardIsVaultShare) {
-            (debtRepaid, surplusReturned) =
-                _repayFromVaultShares(pos, user, rewardTok, netReward);
+            (debtRepaid, surplusReturned, keeperPaid) =
+                _repayFromVaultShares(pos, user, rewardTok, available, maxSharesToRedeem);
         } else {
+            pos.accrued = 0;
+            keeperPaid = available * pos.keeperBountyBps / 10_000;
+            if (keeperPaid != 0) rewardTok.safeTransfer(msg.sender, keeperPaid);
             (debtRepaid, overflowLent, surplusReturned) =
-                _repayAndOverflow(pos, user, netReward);
+                _repayAndOverflow(pos, user, available - keeperPaid);
         }
 
         emit Repaid(
@@ -236,33 +249,104 @@ contract MorphoVaultRepayer is ReentrancyGuard {
         return pos.accrued + pos.staked.fullMulDiv(acc - pos.paid, ACC_SCALE);
     }
 
+    struct SharePlan {
+        uint256 maxNet;
+        uint256 targetRedeem;
+        uint256 toRedeem;
+    }
+
     function _repayFromVaultShares(
         UserPosition storage pos,
         address user,
         address shareToken,
-        uint256 netShares
-    ) internal returns (uint256 debtRepaid, uint256 sharesReturned) {
-        IMorpho.MarketParams memory mp = pos.marketParams;
-        (uint128 borrowShares, uint256 debtAssets) = _liveDebt(mp, pos.borrower);
+        uint256 available,
+        uint256 maxSharesToRedeem
+    ) internal returns (uint256 debtRepaid, uint256 sharesReturned, uint256 keeperPaid) {
+        (uint128 borrowShares, uint256 debtAssets) = _liveDebt(pos.marketParams, pos.borrower);
         if (borrowShares == 0) {
-            // Loan is already paid off: keep shares compounding lending yield directly in `user`!
-            shareToken.safeTransfer(user, netShares);
-            return (0, netShares);
+            pos.accrued = 0;
+            keeperPaid = available * pos.keeperBountyBps / 10_000;
+            if (keeperPaid != 0) shareToken.safeTransfer(msg.sender, keeperPaid);
+            sharesReturned = available - keeperPaid;
+            if (sharesReturned != 0) shareToken.safeTransfer(user, sharesReturned);
+            return (0, sharesReturned, keeperPaid);
         }
 
-        uint256 sharesNeeded = IMorphoVault(shareToken).previewWithdraw(debtAssets);
-        uint256 toRedeem = sharesNeeded < netShares ? sharesNeeded : netShares;
-        // The share token comes from the vault's strategy, which anyone can deploy, so count
-        // what arrived rather than what `redeem` reports.
-        uint256 loanBefore = mp.loanToken.balanceOf(address(this));
-        IMorphoVault(shareToken).redeem(toRedeem, address(this), address(this));
-        uint256 loanReceived = mp.loanToken.balanceOf(address(this)) - loanBefore;
-        uint256 unusedShares = netShares - toRedeem;
-        if (unusedShares != 0) shareToken.safeTransfer(user, unusedShares);
+        SharePlan memory plan =
+            _planShareRedeem(pos, shareToken, available, debtAssets, maxSharesToRedeem);
+        if (plan.toRedeem == 0) revert LendingVaultIlliquid();
+
+        uint256 loanReceived =
+            _redeemVaultShares(shareToken, pos.marketParams.loanToken, plan.toRedeem);
+        uint256 unusedShares;
+        (keeperPaid, unusedShares) =
+            _settleShareAccounting(pos, user, shareToken, available, plan);
 
         uint256 overflowLoan;
         (debtRepaid, overflowLoan, sharesReturned) = _repayAndOverflow(pos, user, loanReceived);
         sharesReturned += unusedShares + overflowLoan;
+    }
+
+    function _planShareRedeem(
+        UserPosition storage pos,
+        address shareToken,
+        uint256 available,
+        uint256 debtAssets,
+        uint256 maxSharesToRedeem
+    ) internal view returns (SharePlan memory plan) {
+        plan.maxNet =
+            available - (available * pos.keeperBountyBps / 10_000);
+        uint256 sharesNeeded = IMorphoVault(shareToken).previewWithdraw(debtAssets);
+        plan.targetRedeem = sharesNeeded < plan.maxNet ? sharesNeeded : plan.maxNet;
+        plan.toRedeem = _clampRedeemable(shareToken, plan.targetRedeem, maxSharesToRedeem);
+    }
+
+    function _redeemVaultShares(address shareToken, address loanToken, uint256 toRedeem)
+        internal
+        returns (uint256 loanReceived)
+    {
+        uint256 loanBefore = loanToken.balanceOf(address(this));
+        try IMorphoVault(shareToken).redeem(toRedeem, address(this), address(this)) { }
+        catch {
+            revert LendingVaultIlliquid();
+        }
+        loanReceived = loanToken.balanceOf(address(this)) - loanBefore;
+    }
+
+    function _settleShareAccounting(
+        UserPosition storage pos,
+        address user,
+        address shareToken,
+        uint256 available,
+        SharePlan memory plan
+    ) internal returns (uint256 keeperPaid, uint256 unusedShares) {
+        if (plan.toRedeem < plan.targetRedeem) {
+            uint256 grossUsed = plan.toRedeem.fullMulDivUp(10_000, 10_000 - pos.keeperBountyBps);
+            if (grossUsed > available) grossUsed = available;
+            keeperPaid = grossUsed - plan.toRedeem;
+            pos.accrued = available - grossUsed;
+        } else {
+            pos.accrued = 0;
+            keeperPaid = available * pos.keeperBountyBps / 10_000;
+            unusedShares = plan.maxNet - plan.toRedeem;
+            if (unusedShares != 0) shareToken.safeTransfer(user, unusedShares);
+        }
+        if (keeperPaid != 0) shareToken.safeTransfer(msg.sender, keeperPaid);
+    }
+
+    function _clampRedeemable(address shareToken, uint256 target, uint256 callerCap)
+        internal
+        view
+        returns (uint256 toRedeem)
+    {
+        toRedeem = callerCap < target ? callerCap : target;
+        // Standard ERC-4626 vaults report available liquidity via `maxRedeem`. Morpho Vault V2
+        // may return 0 by design even when liquid, so only clamp when `cap > 0`.
+        try IMorphoVault(shareToken).maxRedeem(address(this)) returns (uint256 cap) {
+            if (cap != 0) {
+                if (cap < toRedeem) toRedeem = cap;
+            }
+        } catch { }
     }
 
     function _repayAndOverflow(UserPosition storage pos, address user, uint256 loanAmount)

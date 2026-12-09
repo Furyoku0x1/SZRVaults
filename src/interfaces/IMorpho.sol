@@ -79,6 +79,7 @@ interface IMorpho {
 interface IMorphoVault {
     function asset() external view returns (address);
     function maxDeposit(address receiver) external view returns (uint256);
+    function maxRedeem(address owner) external view returns (uint256);
     function previewDeposit(uint256 assets) external view returns (uint256);
     function previewWithdraw(uint256 assets) external view returns (uint256);
     function previewRedeem(uint256 shares) external view returns (uint256);

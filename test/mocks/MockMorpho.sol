@@ -41,6 +41,8 @@ contract MockMorphoVault is ERC20, IMorphoVault {
     string internal vaultName;
     string internal vaultSymbol;
     uint256 public cap = type(uint256).max;
+    uint256 public liquidLimit = type(uint256).max;
+    bool public reportZeroMaxRedeem;
     bytes public lastDepositCalldata;
 
     constructor(address asset_, string memory name_, string memory symbol_) {
@@ -59,6 +61,22 @@ contract MockMorphoVault is ERC20, IMorphoVault {
 
     function setCap(uint256 cap_) external {
         cap = cap_;
+    }
+
+    function setLiquidLimit(uint256 limit_) external {
+        liquidLimit = limit_;
+    }
+
+    function setReportZeroMaxRedeem(bool flag) external {
+        reportZeroMaxRedeem = flag;
+    }
+
+    function maxRedeem(address owner) external view returns (uint256) {
+        if (reportZeroMaxRedeem) return 0;
+        uint256 bal = balanceOf(owner);
+        if (liquidLimit == type(uint256).max) return bal;
+        uint256 capShares = previewDeposit(liquidLimit);
+        return capShares < bal ? capShares : bal;
     }
 
     function totalAssets() public view returns (uint256) {
@@ -80,6 +98,10 @@ contract MockMorphoVault is ERC20, IMorphoVault {
 
     function previewRedeem(uint256 shares) public view returns (uint256) {
         return shares.fullMulDiv(totalAssets() + 1, totalSupply() + 1e6);
+    }
+
+    function convertToAssets(uint256 shares) external view returns (uint256) {
+        return previewRedeem(shares);
     }
 
     function deposit(uint256 assets, address receiver) external returns (uint256 shares) {
@@ -106,6 +128,8 @@ contract MockMorphoVault is ERC20, IMorphoVault {
     {
         if (msg.sender != owner) _spendAllowance(owner, msg.sender, shares);
         assets = previewRedeem(shares);
+        if (assets > liquidLimit) revert("illiquid");
+        if (liquidLimit != type(uint256).max) liquidLimit -= assets;
         _burn(owner, shares);
         asset.safeTransfer(receiver, assets);
     }

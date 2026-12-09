@@ -5,6 +5,7 @@ import { Test } from "forge-std/Test.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
 import { IBorroOptionsDesk } from "../../src/interfaces/IBorroOptionsDesk.sol";
 import { IMorpho, IMorphoVault } from "../../src/interfaces/IMorpho.sol";
+import { ISwapAdapter } from "../../src/interfaces/ISwapAdapter.sol";
 import {
     IRepayerVaultFactory,
     MorphoVaultRepayer
@@ -124,7 +125,14 @@ contract RobinhoodBorroForkTest is Test {
         vaultFactory = new IndexYieldVaultFactory(poolFactory);
 
         MorphoVaultLendingStrategy strat = new MorphoVaultLendingStrategy(
-            address(pool), oracle, 150, IMorphoVault(BORRO_BUSDG), address(0), address(0), ""
+            address(pool),
+            oracle,
+            150,
+            IMorphoVault(BORRO_BUSDG),
+            address(0),
+            address(0),
+            ISwapAdapter(address(0)),
+            ""
         );
         IndexYieldVault.Config memory cfg = IndexYieldVault.Config({
             name: "Borro bUSDG Yield Vault",
@@ -228,6 +236,7 @@ contract RobinhoodBorroForkTest is Test {
             IMorphoVault(LONGBOW_CORE_USDG),
             address(0),
             address(0),
+            ISwapAdapter(address(0)),
             "SAZARE"
         );
         IndexYieldVault vault =

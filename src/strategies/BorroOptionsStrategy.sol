@@ -4,7 +4,7 @@ pragma solidity 0.8.30;
 import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
 import { IBorroOptionsDesk } from "../interfaces/IBorroOptionsDesk.sol";
-import { IHyperCoreOracle } from "../interfaces/IHyperCoreOracle.sol";
+import { IPriceOracle } from "../interfaces/IPriceOracle.sol";
 import { IIndexYieldVault } from "../interfaces/IIndexYieldVault.sol";
 import { IChainlinkAggregator } from "../oracles/ChainlinkOracle.sol";
 import { BaseAccumulationStrategy } from "./BaseAccumulationStrategy.sol";
@@ -21,7 +21,7 @@ contract BorroOptionsStrategy is BaseAccumulationStrategy {
 
     struct OptionsConfig {
         address indexPool;
-        IHyperCoreOracle oracle;
+        IPriceOracle oracle;
         uint16 maxSlippageBps;
         address curator;
         IBorroOptionsDesk optionsDesk;

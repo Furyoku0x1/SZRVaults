@@ -4,8 +4,9 @@ pragma solidity 0.8.30;
 import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
 import { ReentrancyGuard } from "solady/utils/ReentrancyGuard.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
-import { IHyperCoreOracle } from "../interfaces/IHyperCoreOracle.sol";
 import { IIndexPool } from "../interfaces/IIndexPool.sol";
+import { IPriceOracle } from "../interfaces/IPriceOracle.sol";
+import { ISwapAdapter } from "../interfaces/ISwapAdapter.sol";
 import { IYieldStrategy } from "../interfaces/IYieldStrategy.sol";
 
 interface IStrategyToken {
@@ -14,8 +15,8 @@ interface IStrategyToken {
 
 /// @notice Shared base for oracle-bounded yield-accumulation strategies over an SZR `IndexPool`.
 /// @dev Exits harvested `IndexPool` shares into underlying tokens, values converted tokens through
-/// an Elysium / HyperCore read-precompile oracle, and enforces `maxSlippageBps` so permissionless
-/// keepers cannot sandwich harvests.
+/// any chain-agnostic `IPriceOracle` (Chainlink, ERC-4626 share rates, or Elysium read
+/// precompiles), and enforces `maxSlippageBps` so permissionless keepers cannot sandwich harvests.
 abstract contract BaseAccumulationStrategy is IYieldStrategy, ReentrancyGuard {
     using FixedPointMathLib for uint256;
     using SafeTransferLib for address;
@@ -23,7 +24,7 @@ abstract contract BaseAccumulationStrategy is IYieldStrategy, ReentrancyGuard {
     uint16 public constant MAX_SLIPPAGE_BPS = 2_000;
 
     address public immutable indexPool;
-    IHyperCoreOracle public immutable oracle;
+    IPriceOracle public immutable oracle;
     uint16 public immutable maxSlippageBps;
     address public immutable deployer;
 
@@ -46,7 +47,7 @@ abstract contract BaseAccumulationStrategy is IYieldStrategy, ReentrancyGuard {
 
     event VaultBound(address indexed vault);
 
-    constructor(address indexPool_, IHyperCoreOracle oracle_, uint16 maxSlippageBps_) {
+    constructor(address indexPool_, IPriceOracle oracle_, uint16 maxSlippageBps_) {
         if (indexPool_ == address(0)) revert ZeroAddress();
         if (address(oracle_) == address(0)) revert ZeroAddress();
         if (maxSlippageBps_ > MAX_SLIPPAGE_BPS) revert InvalidSlippage();
@@ -171,6 +172,25 @@ abstract contract BaseAccumulationStrategy is IYieldStrategy, ReentrancyGuard {
         (, amountOut) = IIndexPool(pool)
             .swap(tokenIn, tokenOut, amountIn, true, 0, address(this), block.timestamp);
         tokenIn.safeApprove(pool, 0);
+    }
+
+    /// @dev Executes an external swap via `ISwapAdapter` (Uniswap V3, hookless Uniswap V4, or
+    /// allowlisted aggregator), resetting approvals and checking the exact `tokenOut` delta.
+    function _swapViaAdapter(
+        ISwapAdapter adapter,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 minOut,
+        bytes memory swapData
+    ) internal returns (uint256 amountOut) {
+        uint256 beforeOut = tokenOut.balanceOf(address(this));
+        tokenIn.safeApproveWithRetry(address(adapter), amountIn);
+        adapter.swap(tokenIn, tokenOut, amountIn, minOut, address(this), swapData);
+        tokenIn.safeApprove(address(adapter), 0);
+        uint256 afterOut = tokenOut.balanceOf(address(this));
+        if (afterOut > beforeOut) amountOut = afterOut - beforeOut;
+        if (amountOut < minOut) revert OracleSlippage(amountOut, minOut);
     }
 
     /// @dev Verifies `actualOut` meets the HyperCore oracle minimum for `convertedUsd`.

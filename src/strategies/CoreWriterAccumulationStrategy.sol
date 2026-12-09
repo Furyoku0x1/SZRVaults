@@ -6,7 +6,7 @@ import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
 import { CoreWriterLib } from "../elysium/CoreWriterLib.sol";
 import { HyperCorePrecompiles } from "../elysium/HyperCorePrecompiles.sol";
-import { IHyperCoreOracle } from "../interfaces/IHyperCoreOracle.sol";
+import { IPriceOracle } from "../interfaces/IPriceOracle.sol";
 import { BaseAccumulationStrategy, IStrategyToken } from "./BaseAccumulationStrategy.sol";
 
 /// @notice Asynchronous Elysium / HyperCore precompile accumulation strategy.
@@ -36,7 +36,7 @@ contract CoreWriterAccumulationStrategy is BaseAccumulationStrategy, ERC20 {
         string receiptName;
         string receiptSymbol;
         address indexPool;
-        IHyperCoreOracle oracle;
+        IPriceOracle oracle;
         uint16 maxSlippageBps;
         address curator;
         address fundingToken;

@@ -3,6 +3,7 @@ pragma solidity 0.8.30;
 
 import { Test } from "forge-std/Test.sol";
 import { HyperCoreOracle } from "../../src/elysium/HyperCoreOracle.sol";
+import { ISwapAdapter } from "../../src/interfaces/ISwapAdapter.sol";
 import { HyperCorePrecompiles } from "../../src/elysium/HyperCorePrecompiles.sol";
 import {
     IndexPoolAccumulationStrategy
@@ -42,28 +43,19 @@ contract ElysiumVaultForkTest is Test {
         uint256 liveHypePx = oracle.priceUsd(ELYSIUM_WHYPE);
         assertGt(liveHypePx, 1e18);
 
-        address[] memory toks = new address[](2);
-        toks[0] = ELYSIUM_USDC;
-        toks[1] = ELYSIUM_WHYPE;
-        uint256[] memory wts = new uint256[](2);
-        wts[0] = 0.5e18;
-        wts[1] = 0.5e18;
-        uint256[] memory bals = new uint256[](2);
-        bals[0] = 10_000 * liveHypePx / 1e12;
-        bals[1] = 10_000e18;
-
-        MockIndexPool pool = new MockIndexPool(toks, wts, bals, 100_000e18, 3e15);
-        deal(ELYSIUM_USDC, address(pool), bals[0]);
-        deal(ELYSIUM_WHYPE, address(pool), bals[1]);
-        pool.setRefPrice(ELYSIUM_USDC, 1e18);
-        pool.setRefPrice(ELYSIUM_WHYPE, liveHypePx);
-
-        MockIndexPoolFactory poolFactory = new MockIndexPoolFactory();
-        poolFactory.registerPool(address(pool), true);
-        IndexYieldVaultFactory vaultFactory = new IndexYieldVaultFactory(poolFactory);
-
+        (
+            MockIndexPool pool,
+            MockIndexPoolFactory poolFactory,
+            IndexYieldVaultFactory vaultFactory
+        ) = _setupLivePool(liveHypePx);
         IndexPoolAccumulationStrategy strat = new IndexPoolAccumulationStrategy(
-            address(pool), oracle, 100, ELYSIUM_WHYPE, address(0), address(0)
+            address(pool),
+            oracle,
+            100,
+            ELYSIUM_WHYPE,
+            address(0),
+            address(0),
+            ISwapAdapter(address(0))
         );
         IndexYieldVault.Config memory cfg = IndexYieldVault.Config({
             name: "Elysium HYPE Yield Vault",
@@ -88,6 +80,35 @@ contract ElysiumVaultForkTest is Test {
         assertGt(outReceived, 180e18);
 
         _rehearseNativeHypeZap(poolFactory, vaultFactory, vault);
+    }
+
+    function _setupLivePool(uint256 liveHypePx)
+        internal
+        returns (
+            MockIndexPool pool,
+            MockIndexPoolFactory poolFactory,
+            IndexYieldVaultFactory vaultFactory
+        )
+    {
+        address[] memory toks = new address[](2);
+        toks[0] = ELYSIUM_USDC;
+        toks[1] = ELYSIUM_WHYPE;
+        uint256[] memory wts = new uint256[](2);
+        wts[0] = 0.5e18;
+        wts[1] = 0.5e18;
+        uint256[] memory bals = new uint256[](2);
+        bals[0] = 10_000 * liveHypePx / 1e12;
+        bals[1] = 10_000e18;
+
+        pool = new MockIndexPool(toks, wts, bals, 100_000e18, 3e15);
+        deal(ELYSIUM_USDC, address(pool), bals[0]);
+        deal(ELYSIUM_WHYPE, address(pool), bals[1]);
+        pool.setRefPrice(ELYSIUM_USDC, 1e18);
+        pool.setRefPrice(ELYSIUM_WHYPE, liveHypePx);
+
+        poolFactory = new MockIndexPoolFactory();
+        poolFactory.registerPool(address(pool), true);
+        vaultFactory = new IndexYieldVaultFactory(poolFactory);
     }
 
     function _rehearseNativeHypeZap(

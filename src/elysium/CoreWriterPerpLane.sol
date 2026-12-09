@@ -1,49 +1,125 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
+import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
 import { ReentrancyGuard } from "solady/utils/ReentrancyGuard.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
-import { CoreWriterLib } from "./CoreWriterLib.sol";
 import { IPerpExecutionLane } from "../interfaces/IPerpExecutionLane.sol";
+import { CoreWriterLib } from "./CoreWriterLib.sol";
+import { HyperCorePrecompiles } from "./HyperCorePrecompiles.sol";
 
-/// @notice Dedicated `IPerpExecutionLane` backed by HyperCore `CoreWriter` (`0x3333...3333`).
-/// @dev Each instance owns an isolated HyperCore perp account (`perpAccount() == address(this)`)
-/// and accepts calls only from its bound strategy. Swap this contract for an `ElysiumPerpLane`
-/// once Kinetiq activates native `ElysiumCoreWriter` on Elysium.
+/// @notice Elysium / HyperCore `IPerpExecutionLane` adapter backed by `CoreWriter`
+/// (`0x3333...3333`) and HyperCore read precompiles (`0x0800`/`0x0803`/`0x0806`/`0x0807`/`0x080f`).
+/// @dev Encapsulates all HyperCore-specific precompile reads, tick/lot quantization, and shim-to-
+/// native migration so `PerpRatchetStrategy` remains 100% chain-agnostic across all EVM networks.
 contract CoreWriterPerpLane is IPerpExecutionLane, ReentrancyGuard {
+    using FixedPointMathLib for uint256;
     using SafeTransferLib for address;
+
+    struct CoreLaneConfig {
+        address coreWriter;
+        address coreBridgeTarget;
+        uint64 coreUsdcToken;
+        uint8 perpPriceDecimals;
+        uint8 perpSzDecimals;
+        address curator;
+        address positionTarget;
+        address withdrawableTarget;
+        address marginSummaryTarget;
+        address markPxTarget;
+        address oraclePxTarget;
+    }
+
+    struct AssetDecimals {
+        bool configured;
+        uint8 priceDecimals;
+        uint8 szDecimals;
+    }
+
+    uint8 internal constant PERP_MAX_DECIMALS = 6;
+    uint256 internal constant CORE_PRICE_SCALE = 1e8;
+    uint256 internal constant CORE_SZ_SCALE = 1e8;
 
     address public immutable coreWriter;
     address public immutable coreBridgeTarget;
     uint64 public immutable coreUsdcToken;
+    uint8 public immutable perpPriceDecimals;
+    uint8 public immutable perpSzDecimals;
     address public immutable deployer;
 
     address public strategy;
+    address public curator;
+    address public nominee;
+    bool public nativeLocked;
+
+    address public positionTarget;
+    address public withdrawableTarget;
+    address public marginSummaryTarget;
+    address public markPxTarget;
+    address public oraclePxTarget;
+    mapping(uint32 asset => AssetDecimals) public assetDecimals;
 
     error ZeroAddress();
     error NotDeployer();
+    error NotCurator();
     error AlreadyBound();
+    error AlreadyNative();
     error NotStrategy();
     error ZeroAmount();
+    error ZeroPrice();
+    error InvalidParams();
+    error AmountOverflow();
 
     event StrategyBound(address indexed strategy);
+    event CuratorNominated(address indexed next);
+    event CuratorSet(address indexed next);
+    event SwitchedToNative();
     event MarginDeposited(address indexed fundingToken, uint256 amount, uint64 usd6);
     event OrderSubmitted(
         bytes32 indexed intentId, uint32 asset, bool isBuy, uint64 sz, uint64 px
     );
     event MarginWithdrawRequested(uint64 usd6, address indexed recipient);
     event SpotMoved(uint64 usd6, bool toPerp);
+    event AssetDecimalsSet(uint32 indexed asset, uint8 priceDecimals, uint8 szDecimals);
 
-    constructor(address coreWriter_, address coreBridgeTarget_, uint64 coreUsdcToken_) {
-        if (coreBridgeTarget_ == address(0)) revert ZeroAddress();
-        coreWriter = coreWriter_ == address(0) ? CoreWriterLib.CORE_WRITER : coreWriter_;
-        coreBridgeTarget = coreBridgeTarget_;
-        coreUsdcToken = coreUsdcToken_;
+    constructor(CoreLaneConfig memory cfg) {
+        if (cfg.coreBridgeTarget == address(0)) revert ZeroAddress();
+        if (cfg.curator == address(0)) revert ZeroAddress();
+        if (cfg.perpSzDecimals > PERP_MAX_DECIMALS) revert InvalidParams();
+        if (cfg.perpPriceDecimals + cfg.perpSzDecimals != PERP_MAX_DECIMALS) {
+            revert InvalidParams();
+        }
+        coreWriter = cfg.coreWriter == address(0) ? CoreWriterLib.CORE_WRITER : cfg.coreWriter;
+        coreBridgeTarget = cfg.coreBridgeTarget;
+        coreUsdcToken = cfg.coreUsdcToken;
+        perpPriceDecimals = cfg.perpPriceDecimals;
+        perpSzDecimals = cfg.perpSzDecimals;
+        curator = cfg.curator;
         deployer = msg.sender;
+
+        positionTarget = cfg.positionTarget == address(0)
+            ? HyperCorePrecompiles.POSITION
+            : cfg.positionTarget;
+        withdrawableTarget = cfg.withdrawableTarget == address(0)
+            ? HyperCorePrecompiles.WITHDRAWABLE
+            : cfg.withdrawableTarget;
+        marginSummaryTarget = cfg.marginSummaryTarget == address(0)
+            ? HyperCorePrecompiles.ACCOUNT_MARGIN_SUMMARY
+            : cfg.marginSummaryTarget;
+        markPxTarget =
+            cfg.markPxTarget == address(0) ? HyperCorePrecompiles.MARK_PX : cfg.markPxTarget;
+        oraclePxTarget = cfg.oraclePxTarget == address(0)
+            ? HyperCorePrecompiles.ORACLE_PX
+            : cfg.oraclePxTarget;
     }
 
     modifier onlyStrategy() {
         if (msg.sender != strategy) revert NotStrategy();
+        _;
+    }
+
+    modifier onlyCurator() {
+        if (msg.sender != curator) revert NotCurator();
         _;
     }
 
@@ -55,8 +131,116 @@ contract CoreWriterPerpLane is IPerpExecutionLane, ReentrancyGuard {
         emit StrategyBound(strategy_);
     }
 
+    function nominateCurator(address next) external onlyCurator {
+        nominee = next;
+        emit CuratorNominated(next);
+    }
+
+    function acceptCurator() external {
+        if (msg.sender != nominee) revert NotCurator();
+        curator = msg.sender;
+        nominee = address(0);
+        emit CuratorSet(msg.sender);
+    }
+
+    /// @notice Configures per-asset HyperCore `(priceDecimals, szDecimals)` for multi-asset
+    /// strategies trading heterogeneous markets (e.g. BTC + ETH + HYPE) through one lane.
+    function setAssetDecimals(uint32 asset, uint8 priceDec, uint8 szDec) external onlyCurator {
+        if (szDec > PERP_MAX_DECIMALS) revert InvalidParams();
+        if (priceDec + szDec != PERP_MAX_DECIMALS) revert InvalidParams();
+        assetDecimals[asset] =
+            AssetDecimals({ configured: true, priceDecimals: priceDec, szDecimals: szDec });
+        emit AssetDecimalsSet(asset, priceDec, szDec);
+    }
+
+    /// @notice One-way switch locking all HyperCore read precompiles to canonical addresses.
+    function switchToNative() external onlyCurator {
+        if (nativeLocked) revert AlreadyNative();
+        nativeLocked = true;
+        positionTarget = HyperCorePrecompiles.POSITION;
+        withdrawableTarget = HyperCorePrecompiles.WITHDRAWABLE;
+        marginSummaryTarget = HyperCorePrecompiles.ACCOUNT_MARGIN_SUMMARY;
+        markPxTarget = HyperCorePrecompiles.MARK_PX;
+        oraclePxTarget = HyperCorePrecompiles.ORACLE_PX;
+        emit SwitchedToNative();
+    }
+
     function perpAccount() external view returns (address) {
         return address(this);
+    }
+
+    function marginState() external view returns (MarginState memory state) {
+        HyperCorePrecompiles.AccountMarginSummary memory margin =
+            HyperCorePrecompiles.accountMarginSummary(marginSummaryTarget, address(this));
+        uint64 free = HyperCorePrecompiles.withdrawable(withdrawableTarget, address(this));
+        state = MarginState({
+            accountValueUsd6: margin.accountValue,
+            ntlPosUsd6: margin.ntlPos,
+            withdrawableUsd6: free
+        });
+    }
+
+    function prices(uint32 asset) external view returns (PerpPrices memory px) {
+        uint256 rawMark = HyperCorePrecompiles.markPx(markPxTarget, asset);
+        uint256 rawOracle = HyperCorePrecompiles.oraclePx(oraclePxTarget, asset);
+        if (rawMark == 0) revert ZeroPrice();
+        if (rawOracle == 0) revert ZeroPrice();
+        (uint8 pDec,) = _decimalsFor(asset);
+        uint256 scale = 10 ** (18 - pDec);
+        px = PerpPrices({ markPxWad: rawMark * scale, oraclePxWad: rawOracle * scale });
+    }
+
+    function livePosition(uint32 asset) external view returns (PerpPosition memory pos) {
+        HyperCorePrecompiles.Position memory raw =
+            HyperCorePrecompiles.position(positionTarget, address(this), uint16(asset));
+        uint64 ntlUsd6;
+        if (raw.szi != 0) {
+            uint256 rawMark = HyperCorePrecompiles.markPx(markPxTarget, asset);
+            if (rawMark != 0) {
+                (uint8 pDec, uint8 sDec) = _decimalsFor(asset);
+                uint256 absSz =
+                    raw.szi > 0 ? uint256(int256(raw.szi)) : uint256(-int256(raw.szi));
+                uint256 markWad = rawMark * (10 ** (18 - pDec));
+                uint256 ntl = absSz.fullMulDiv(markWad, (10 ** sDec) * 1e12);
+                ntlUsd6 = ntl > type(uint64).max ? type(uint64).max : uint64(ntl);
+            } else {
+                ntlUsd6 = raw.entryNtl;
+            }
+        }
+        pos = PerpPosition({
+            szi: raw.szi,
+            entryNtl: raw.entryNtl,
+            notionalUsd6: ntlUsd6,
+            isolatedRawUsd: raw.isolatedRawUsd,
+            leverage: raw.leverage,
+            isIsolated: raw.isIsolated
+        });
+    }
+
+    function quoteOrder(
+        uint32 asset,
+        uint256 notionalUsd6,
+        bool isBuy,
+        uint16 maxOrderPremiumBps
+    ) external view returns (uint64 limitPx, uint64 sz) {
+        uint256 rawMark = HyperCorePrecompiles.markPx(markPxTarget, asset);
+        if (rawMark == 0) revert ZeroPrice();
+        (uint8 pDec, uint8 sDec) = _decimalsFor(asset);
+        uint256 markWad = rawMark * (10 ** (18 - pDec));
+        uint256 limWad = isBuy
+            ? markWad * (10_000 + maxOrderPremiumBps) / 10_000
+            : markWad * (10_000 - maxOrderPremiumBps) / 10_000;
+        uint256 rawLim = limWad.fullMulDiv(CORE_PRICE_SCALE, 1e18);
+        uint256 notionalWad = notionalUsd6 * 1e12;
+        uint256 rawSz = notionalWad.fullMulDiv(CORE_SZ_SCALE, markWad);
+        // HyperCore silently drops orders breaking its tick/lot rules. Buys round price down and
+        // sells round up so the premium cap is never exceeded.
+        rawLim = CoreWriterLib.quantizePx(rawLim, sDec, PERP_MAX_DECIMALS, !isBuy);
+        rawSz = CoreWriterLib.quantizeSz(rawSz, sDec);
+        if (rawLim > type(uint64).max) revert AmountOverflow();
+        if (rawSz > type(uint64).max) revert AmountOverflow();
+        limitPx = uint64(rawLim);
+        sz = uint64(rawSz);
     }
 
     function depositMargin(address fundingToken, uint256 amount, uint64 usd6)
@@ -67,8 +251,6 @@ contract CoreWriterPerpLane is IPerpExecutionLane, ReentrancyGuard {
         if (fundingToken == address(0)) revert ZeroAddress();
         if (amount == 0) revert ZeroAmount();
         if (usd6 == 0) revert ZeroAmount();
-        // HyperCore credits the `from` of the bridge transfer, so it must be this lane (the
-        // perp account), not the strategy.
         fundingToken.safeTransferFrom(msg.sender, address(this), amount);
         fundingToken.safeTransfer(coreBridgeTarget, amount);
         CoreWriterLib.send(coreWriter, CoreWriterLib.encodeUsdClassTransfer(usd6, true));
@@ -88,7 +270,7 @@ contract CoreWriterPerpLane is IPerpExecutionLane, ReentrancyGuard {
             order.limitPx,
             order.sz,
             order.reduceOnly,
-            order.tif,
+            CoreWriterLib.TIF_IOC,
             order.cloid
         );
         CoreWriterLib.send(coreWriter, action);
@@ -99,9 +281,7 @@ contract CoreWriterPerpLane is IPerpExecutionLane, ReentrancyGuard {
     function withdrawMargin(uint64 usd6, address recipient) external nonReentrant onlyStrategy {
         if (usd6 == 0) revert ZeroAmount();
         if (recipient == address(0)) revert ZeroAddress();
-        // Move USDC from perp class to spot class, then spotSend to the EVM bridge target.
         CoreWriterLib.send(coreWriter, CoreWriterLib.encodeUsdClassTransfer(usd6, false));
-        // HyperCore spot USDC uses 8 decimals (1e8) whereas perp USD transfers use 6 (1e6).
         uint64 spotWei = usd6 * 100;
         CoreWriterLib.send(
             coreWriter, CoreWriterLib.encodeSpotSend(coreBridgeTarget, coreUsdcToken, spotWei)
@@ -109,9 +289,6 @@ contract CoreWriterPerpLane is IPerpExecutionLane, ReentrancyGuard {
         emit MarginWithdrawRequested(usd6, recipient);
     }
 
-    /// @inheritdoc IPerpExecutionLane
-    /// @dev A HyperCore `spotSend` to the bridge credits the sender on the EVM, which is this
-    /// lane, so withdrawn margin lands here and is forwarded on request.
     function claimWithdrawn(address token, address recipient)
         external
         nonReentrant
@@ -123,7 +300,6 @@ contract CoreWriterPerpLane is IPerpExecutionLane, ReentrancyGuard {
         if (amount != 0) token.safeTransfer(recipient, amount);
     }
 
-    /// @inheritdoc IPerpExecutionLane
     function moveSpot(uint64 usd6, bool toPerp) external nonReentrant onlyStrategy {
         if (usd6 == 0) revert ZeroAmount();
         if (toPerp) {
@@ -135,5 +311,11 @@ contract CoreWriterPerpLane is IPerpExecutionLane, ReentrancyGuard {
             );
         }
         emit SpotMoved(usd6, toPerp);
+    }
+
+    function _decimalsFor(uint32 asset) internal view returns (uint8 pDec, uint8 sDec) {
+        AssetDecimals memory d = assetDecimals[asset];
+        if (d.configured) return (d.priceDecimals, d.szDecimals);
+        return (perpPriceDecimals, perpSzDecimals);
     }
 }

@@ -2,7 +2,7 @@
 pragma solidity 0.8.30;
 
 import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
-import { IHyperCoreOracle } from "../interfaces/IHyperCoreOracle.sol";
+import { IPriceOracle } from "../interfaces/IPriceOracle.sol";
 
 interface IChainlinkAggregator {
     function decimals() external view returns (uint8);
@@ -22,16 +22,34 @@ interface IChainlinkToken {
     function decimals() external view returns (uint8);
 }
 
-/// @notice Chainlink-backed USD oracle implementing `IHyperCoreOracle` so all `SZRVaults`
-/// strategies work identically on Robinhood Chain (Borro Markets stock tokens + USDG) and other
-/// EVM chains without HyperCore precompiles.
-contract ChainlinkOracle is IHyperCoreOracle {
+interface IERC4626PricedVault {
+    function asset() external view returns (address);
+    function decimals() external view returns (uint8);
+    function convertToAssets(uint256 shares) external view returns (uint256);
+}
+
+/// @notice Chain-agnostic EVM USD oracle implementing `IPriceOracle` for Robinhood Chain,
+/// Arbitrum, Base, Optimism, Ethereum, and any other EVM chain without HyperCore precompiles.
+/// @dev Supports three feed kinds:
+///      1. `CHAINLINK`: any Chainlink / RedStone / API3 `AggregatorV3Interface` feed.
+///      2. `FIXED_USD`: constant WAD USD price (e.g. `USDG`/`USDC` = `1e18`).
+///      3. `ERC4626_VAULT`: 1-hop ERC-4626 share pricing (`convertToAssets(1 unit)` priced via
+///         its underlying asset's `CHAINLINK` or `FIXED_USD` feed, e.g. `bSPY`, `lbcoreUSDG`,
+///         `wstETH`, `sUSDS`).
+contract ChainlinkOracle is IPriceOracle {
     using FixedPointMathLib for uint256;
 
+    enum FeedKind {
+        NONE,
+        CHAINLINK,
+        FIXED_USD,
+        ERC4626_VAULT
+    }
+
     struct Feed {
-        bool configured;
-        bool isFixed;
+        FeedKind kind;
         address aggregator;
+        address underlying;
         uint8 tokenDecimals;
         uint8 feedDecimals;
         uint64 maxAge;
@@ -53,6 +71,7 @@ contract ChainlinkOracle is IHyperCoreOracle {
     event AdminSet(address indexed next);
     event FeedSet(address indexed token, address indexed aggregator, uint64 maxAge);
     event FixedFeedSet(address indexed token, uint256 fixedPriceWad);
+    event VaultFeedSet(address indexed vaultToken, address indexed underlying);
 
     constructor(address admin_) {
         if (admin_ == address(0)) revert ZeroAddress();
@@ -85,9 +104,9 @@ contract ChainlinkOracle is IHyperCoreOracle {
         if (tokenDec > 18) revert InvalidDecimals();
         if (feedDec > 18) revert InvalidDecimals();
         feeds[token] = Feed({
-            configured: true,
-            isFixed: false,
+            kind: FeedKind.CHAINLINK,
             aggregator: aggregator,
+            underlying: address(0),
             tokenDecimals: tokenDec,
             feedDecimals: feedDec,
             maxAge: maxAge,
@@ -102,9 +121,9 @@ contract ChainlinkOracle is IHyperCoreOracle {
         uint8 tokenDec = IChainlinkToken(token).decimals();
         if (tokenDec > 18) revert InvalidDecimals();
         feeds[token] = Feed({
-            configured: true,
-            isFixed: true,
+            kind: FeedKind.FIXED_USD,
             aggregator: address(0),
+            underlying: address(0),
             tokenDecimals: tokenDec,
             feedDecimals: 18,
             maxAge: 0,
@@ -113,32 +132,59 @@ contract ChainlinkOracle is IHyperCoreOracle {
         emit FixedFeedSet(token, fixedPriceWad);
     }
 
+    /// @notice Configures an ERC-4626 share token priced via `convertToAssets` against an already
+    /// configured `CHAINLINK` or `FIXED_USD` underlying feed (1-hop, non-recursive).
+    function setVaultFeed(address vaultToken) external onlyAdmin {
+        if (vaultToken == address(0)) revert ZeroAddress();
+        address underlying = IERC4626PricedVault(vaultToken).asset();
+        if (underlying == address(0)) revert ZeroAddress();
+        Feed memory base = feeds[underlying];
+        if (base.kind == FeedKind.NONE) revert InvalidFeed();
+        if (base.kind == FeedKind.ERC4626_VAULT) revert InvalidFeed();
+        uint8 shareDec = IERC4626PricedVault(vaultToken).decimals();
+        if (shareDec > 18) revert InvalidDecimals();
+        feeds[vaultToken] = Feed({
+            kind: FeedKind.ERC4626_VAULT,
+            aggregator: address(0),
+            underlying: underlying,
+            tokenDecimals: shareDec,
+            feedDecimals: base.tokenDecimals,
+            maxAge: 0,
+            fixedPriceWad: 0
+        });
+        emit VaultFeedSet(vaultToken, underlying);
+    }
+
     function feedOf(address token) external view returns (Feed memory) {
         return feeds[token];
     }
 
-    /// @inheritdoc IHyperCoreOracle
+    /// @inheritdoc IPriceOracle
     function priceUsd(address token) public view returns (uint256) {
         Feed memory entry = feeds[token];
-        if (!entry.configured) revert InvalidFeed();
-        if (entry.isFixed) return entry.fixedPriceWad;
-        (, int256 answer,, uint256 updatedAt,) =
-            IChainlinkAggregator(entry.aggregator).latestRoundData();
-        if (answer <= 0) revert InvalidPrice();
-        if (updatedAt == 0) revert StalePrice();
-        if (block.timestamp > updatedAt + entry.maxAge) revert StalePrice();
-        return uint256(answer) * (10 ** (18 - entry.feedDecimals));
+        if (entry.kind == FeedKind.NONE) revert InvalidFeed();
+        if (entry.kind == FeedKind.ERC4626_VAULT) {
+            Feed memory base = feeds[entry.underlying];
+            if (base.kind == FeedKind.NONE) revert InvalidFeed();
+            if (base.kind == FeedKind.ERC4626_VAULT) revert InvalidFeed();
+            uint256 assetsPerShare =
+                IERC4626PricedVault(token).convertToAssets(10 ** entry.tokenDecimals);
+            if (assetsPerShare == 0) revert InvalidPrice();
+            uint256 basePx = _directPriceUsd(base);
+            return assetsPerShare.fullMulDiv(basePx, 10 ** base.tokenDecimals);
+        }
+        return _directPriceUsd(entry);
     }
 
-    /// @inheritdoc IHyperCoreOracle
+    /// @inheritdoc IPriceOracle
     function valueUsd(address token, uint256 amount) public view returns (uint256) {
         if (amount == 0) return 0;
         Feed memory entry = feeds[token];
-        if (!entry.configured) revert InvalidFeed();
+        if (entry.kind == FeedKind.NONE) revert InvalidFeed();
         return amount.fullMulDiv(priceUsd(token), 10 ** entry.tokenDecimals);
     }
 
-    /// @inheritdoc IHyperCoreOracle
+    /// @inheritdoc IPriceOracle
     function quoteOut(address tokenIn, uint256 amountIn, address tokenOut)
         external
         view
@@ -147,8 +193,18 @@ contract ChainlinkOracle is IHyperCoreOracle {
         if (amountIn == 0) return 0;
         if (tokenIn == tokenOut) return amountIn;
         Feed memory outFeed = feeds[tokenOut];
-        if (!outFeed.configured) revert InvalidFeed();
+        if (outFeed.kind == FeedKind.NONE) revert InvalidFeed();
         uint256 usd = valueUsd(tokenIn, amountIn);
         return usd.fullMulDiv(10 ** outFeed.tokenDecimals, priceUsd(tokenOut));
+    }
+
+    function _directPriceUsd(Feed memory entry) internal view returns (uint256) {
+        if (entry.kind == FeedKind.FIXED_USD) return entry.fixedPriceWad;
+        (, int256 answer,, uint256 updatedAt,) =
+            IChainlinkAggregator(entry.aggregator).latestRoundData();
+        if (answer <= 0) revert InvalidPrice();
+        if (updatedAt == 0) revert StalePrice();
+        if (block.timestamp > updatedAt + entry.maxAge) revert StalePrice();
+        return uint256(answer) * (10 ** (18 - entry.feedDecimals));
     }
 }

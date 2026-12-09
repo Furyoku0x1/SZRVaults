@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
-/// @notice USD price and cross-quote oracle backed by Elysium / HyperCore read precompiles.
-interface IHyperCoreOracle {
+/// @notice Chain-agnostic USD price and cross-quote oracle used by all `SZRVaults` strategies and
+/// lending routers across any EVM chain (Chainlink / API3 / RedStone, ERC-4626 share rates, or
+/// Elysium / HyperCore read precompiles).
+interface IPriceOracle {
     /// @notice USD price of 1 whole unit of `token`, scaled to 18 decimals (WAD).
     function priceUsd(address token) external view returns (uint256);
 

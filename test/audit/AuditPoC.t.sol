@@ -217,10 +217,28 @@ contract LaneAuditPoC is Test {
 
     address internal constant BRIDGE = address(0x2000000000000000000000000000000000000000);
 
+    function _makeLane(address writer) internal returns (CoreWriterPerpLane) {
+        return new CoreWriterPerpLane(
+            CoreWriterPerpLane.CoreLaneConfig({
+                coreWriter: writer,
+                coreBridgeTarget: BRIDGE,
+                coreUsdcToken: 0,
+                perpPriceDecimals: 4,
+                perpSzDecimals: 2,
+                curator: address(this),
+                positionTarget: address(0),
+                withdrawableTarget: address(0),
+                marginSummaryTarget: address(0),
+                markPxTarget: address(0),
+                oraclePxTarget: address(0)
+            })
+        );
+    }
+
     /// H-06: margin is bridged with `from = lane`, the account HyperCore must credit.
     function test_H06_depositMarginCreditsTheLane() public {
         MockCoreWriter writer = new MockCoreWriter();
-        CoreWriterPerpLane lane = new CoreWriterPerpLane(address(writer), BRIDGE, 0);
+        CoreWriterPerpLane lane = _makeLane(address(writer));
         lane.bindStrategy(address(this));
         MockERC20 usdc = new MockERC20("USDC", "USDC", 6);
         usdc.mint(address(this), 100e6);
@@ -235,7 +253,7 @@ contract LaneAuditPoC is Test {
     /// H-05: margin bridged back to the lane can be claimed onward by the strategy.
     function test_H05_withdrawnMarginReachesTheStrategy() public {
         MockCoreWriter writer = new MockCoreWriter();
-        CoreWriterPerpLane lane = new CoreWriterPerpLane(address(writer), BRIDGE, 0);
+        CoreWriterPerpLane lane = _makeLane(address(writer));
         lane.bindStrategy(address(this));
         MockERC20 usdc = new MockERC20("USDC", "USDC", 6);
 

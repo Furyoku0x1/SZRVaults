@@ -3,6 +3,7 @@ pragma solidity 0.8.30;
 
 import { Test } from "forge-std/Test.sol";
 import { CoreWriterLib } from "../src/elysium/CoreWriterLib.sol";
+import { ISwapAdapter } from "../src/interfaces/ISwapAdapter.sol";
 import { HyperCoreOracle } from "../src/elysium/HyperCoreOracle.sol";
 import { HyperCorePrecompiles } from "../src/elysium/HyperCorePrecompiles.sol";
 import { BaseAccumulationStrategy } from "../src/strategies/BaseAccumulationStrategy.sol";
@@ -170,7 +171,13 @@ contract StrategiesTest is Test {
 
     function test_indexPoolStrategyDirectAccumulation() public {
         IndexPoolAccumulationStrategy strat = new IndexPoolAccumulationStrategy(
-            address(mainPool), oracle, 100, address(whype), address(0), address(0)
+            address(mainPool),
+            oracle,
+            100,
+            address(whype),
+            address(0),
+            address(0),
+            ISwapAdapter(address(0))
         );
         IndexYieldVault v = _seedVault(address(strat));
 
@@ -195,7 +202,13 @@ contract StrategiesTest is Test {
 
     function test_indexPoolStrategyTwoHopExternalTarget() public {
         IndexPoolAccumulationStrategy strat = new IndexPoolAccumulationStrategy(
-            address(mainPool), oracle, 150, address(kntq), address(usdc), address(kntqPool)
+            address(mainPool),
+            oracle,
+            150,
+            address(kntq),
+            address(usdc),
+            address(kntqPool),
+            ISwapAdapter(address(0))
         );
         IndexYieldVault v = _seedVault(address(strat));
 
@@ -210,7 +223,13 @@ contract StrategiesTest is Test {
 
     function test_indexPoolStrategyBlocksKeeperSandwichViaHyperCoreOracle() public {
         IndexPoolAccumulationStrategy strat = new IndexPoolAccumulationStrategy(
-            address(mainPool), oracle, 100, address(whype), address(0), address(0)
+            address(mainPool),
+            oracle,
+            100,
+            address(whype),
+            address(0),
+            address(0),
+            ISwapAdapter(address(0))
         );
         IndexYieldVault v = _seedVault(address(strat));
 

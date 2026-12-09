@@ -7,6 +7,7 @@ import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
 import { IIndexPool } from "../interfaces/IIndexPool.sol";
 import { IIndexPoolFactory } from "../interfaces/IIndexPoolFactory.sol";
 import { IIndexYieldVault } from "../interfaces/IIndexYieldVault.sol";
+import { ISwapAdapter } from "../interfaces/ISwapAdapter.sol";
 
 interface IZapWrappedNative {
     function deposit() external payable;
@@ -24,6 +25,20 @@ interface IZapVaultFactory {
 contract IndexPoolZap is ReentrancyGuard {
     using FixedPointMathLib for uint256;
     using SafeTransferLib for address;
+
+    struct SwapZapParams {
+        address target;
+        ISwapAdapter adapter;
+        address tokenIn;
+        address poolToken;
+        uint256 amountIn;
+        uint256 minPoolTokenOut;
+        bytes adapterData;
+        uint256[] swapAmounts;
+        uint256 minOut;
+        address receiver;
+        uint256 deadline;
+    }
 
     IIndexPoolFactory public immutable indexPoolFactory;
     IZapVaultFactory public immutable vaultFactory;
@@ -142,6 +157,52 @@ contract IndexPoolZap is ReentrancyGuard {
         );
     }
 
+    /// @notice Swaps an arbitrary external `tokenIn` (or native gas) into `poolToken` via an
+    /// `ISwapAdapter` (Uniswap V3, hookless Uniswap V4, or aggregator), then zaps into an
+    /// `IndexPool` in one transaction.
+    function zapSwapAndJoin(SwapZapParams calldata p)
+        external
+        payable
+        nonReentrant
+        returns (uint256 sharesOut)
+    {
+        _checkCommon(p.receiver, p.amountIn, p.deadline);
+        if (!indexPoolFactory.isPool(p.target)) revert UnknownPool();
+        uint256 poolTokAmt = _swapInputViaAdapter(p);
+        sharesOut = _joinFromHeldToken(
+            p.target, p.poolToken, p.poolToken, poolTokAmt, p.swapAmounts, p.deadline
+        );
+        if (sharesOut < p.minOut) revert Slippage();
+        p.target.safeTransfer(p.receiver, sharesOut);
+        emit ZappedJoin(msg.sender, p.target, p.receiver, p.tokenIn, p.amountIn, sharesOut);
+    }
+
+    /// @notice Swaps an arbitrary external `tokenIn` (or native gas) into `poolToken` via an
+    /// `ISwapAdapter`, zaps into the vault's `IndexPool`, and deposits into `IndexYieldVault`
+    /// in one transaction.
+    function zapSwapAndDepositVault(SwapZapParams calldata p)
+        external
+        payable
+        nonReentrant
+        returns (uint256 indexShares, uint256 vaultShares)
+    {
+        _checkCommon(p.receiver, p.amountIn, p.deadline);
+        address pool = _verifiedVaultPool(p.target);
+        uint256 poolTokAmt = _swapInputViaAdapter(p);
+        indexShares = _joinFromHeldToken(
+            pool, p.poolToken, p.poolToken, poolTokAmt, p.swapAmounts, p.deadline
+        );
+
+        pool.safeApproveWithRetry(p.target, indexShares);
+        vaultShares = IIndexYieldVault(p.target).deposit(indexShares, p.receiver);
+        pool.safeApprove(p.target, 0);
+        if (vaultShares < p.minOut) revert Slippage();
+
+        emit ZappedDepositVault(
+            msg.sender, p.target, p.receiver, p.tokenIn, p.amountIn, indexShares, vaultShares
+        );
+    }
+
     /// @notice Single-token exit from an SZR `IndexPool` into `tokenOut` (or `address(0)` for
     /// native gas).
     function zapExit(
@@ -206,6 +267,29 @@ contract IndexPoolZap is ReentrancyGuard {
         }
     }
 
+    function _swapInputViaAdapter(SwapZapParams calldata p) internal returns (uint256 outAmt) {
+        if (address(p.adapter) == address(0)) revert ZeroAddress();
+        if (p.poolToken == address(0)) revert ZeroAddress();
+        address resolvedIn = _resolve(p.tokenIn);
+        _takeInput(p.tokenIn, p.amountIn);
+
+        uint256 beforeOut = p.poolToken.balanceOf(address(this));
+        resolvedIn.safeApproveWithRetry(address(p.adapter), p.amountIn);
+        p.adapter
+            .swap(
+                resolvedIn,
+                p.poolToken,
+                p.amountIn,
+                p.minPoolTokenOut,
+                address(this),
+                p.adapterData
+            );
+        resolvedIn.safeApprove(address(p.adapter), 0);
+        uint256 afterOut = p.poolToken.balanceOf(address(this));
+        if (afterOut > beforeOut) outAmt = afterOut - beforeOut;
+        if (outAmt < p.minPoolTokenOut) revert Slippage();
+    }
+
     function _joinFromSingleToken(
         address pool,
         address tokenIn,
@@ -219,6 +303,33 @@ contract IndexPoolZap is ReentrancyGuard {
         uint256[] memory swaps =
             _resolveSwapAmounts(pool, tokens.length, inIdx, amountIn, swapAmounts);
         _takeInput(tokenIn, amountIn);
+        shares = _joinFromAllocated(pool, tokens, inIdx, tokenIn, amountIn, swaps, deadline);
+    }
+
+    function _joinFromHeldToken(
+        address pool,
+        address resolvedIn,
+        address refundToken,
+        uint256 amountIn,
+        uint256[] calldata swapAmounts,
+        uint256 deadline
+    ) internal returns (uint256 shares) {
+        address[] memory tokens = IIndexPool(pool).tokens();
+        uint256 inIdx = _findToken(tokens, resolvedIn);
+        uint256[] memory swaps =
+            _resolveSwapAmounts(pool, tokens.length, inIdx, amountIn, swapAmounts);
+        shares = _joinFromAllocated(pool, tokens, inIdx, refundToken, amountIn, swaps, deadline);
+    }
+
+    function _joinFromAllocated(
+        address pool,
+        address[] memory tokens,
+        uint256 inIdx,
+        address refundToken,
+        uint256 amountIn,
+        uint256[] memory swaps,
+        uint256 deadline
+    ) internal returns (uint256 shares) {
         uint256[] memory held = _swapForJoin(pool, tokens, inIdx, amountIn, swaps, deadline);
 
         shares = _maxJoinShares(pool, held);
@@ -234,7 +345,7 @@ contract IndexPoolZap is ReentrancyGuard {
             uint256 dust = held[index] - needed[index];
             if (dust == 0) continue;
             if (index == inIdx) {
-                _sendOrUnwrap(tokenIn, msg.sender, dust);
+                _sendOrUnwrap(refundToken, msg.sender, dust);
             } else {
                 tokens[index].safeTransfer(msg.sender, dust);
             }

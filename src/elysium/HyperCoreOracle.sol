@@ -2,7 +2,7 @@
 pragma solidity 0.8.30;
 
 import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
-import { IHyperCoreOracle } from "../interfaces/IHyperCoreOracle.sol";
+import { IPriceOracle } from "../interfaces/IPriceOracle.sol";
 import { HyperCorePrecompiles } from "./HyperCorePrecompiles.sol";
 
 interface IOracleToken {
@@ -12,7 +12,7 @@ interface IOracleToken {
 /// @notice USD price oracle backed by Elysium / HyperCore read precompiles (`0x0806`..`0x080e`).
 /// @dev Supports configurable shim addresses (e.g. Protos / soft precompiles on Elysium before
 /// native ArbOS upgrades) with a one-way `switchToNative()` migration to canonical addresses.
-contract HyperCoreOracle is IHyperCoreOracle {
+contract HyperCoreOracle is IPriceOracle {
     using FixedPointMathLib for uint256;
 
     enum FeedKind {
@@ -182,7 +182,7 @@ contract HyperCoreOracle is IHyperCoreOracle {
         return feeds[token];
     }
 
-    /// @inheritdoc IHyperCoreOracle
+    /// @inheritdoc IPriceOracle
     function priceUsd(address token) public view returns (uint256) {
         Feed memory entry = feeds[token];
         if (entry.kind == FeedKind.NONE) revert InvalidFeed();
@@ -192,7 +192,7 @@ contract HyperCoreOracle is IHyperCoreOracle {
         return raw * (10 ** (18 - entry.priceDecimals));
     }
 
-    /// @inheritdoc IHyperCoreOracle
+    /// @inheritdoc IPriceOracle
     function valueUsd(address token, uint256 amount) public view returns (uint256) {
         if (amount == 0) return 0;
         Feed memory entry = feeds[token];
@@ -201,7 +201,7 @@ contract HyperCoreOracle is IHyperCoreOracle {
         return amount.fullMulDiv(px, 10 ** entry.tokenDecimals);
     }
 
-    /// @inheritdoc IHyperCoreOracle
+    /// @inheritdoc IPriceOracle
     function quoteOut(address tokenIn, uint256 amountIn, address tokenOut)
         external
         view

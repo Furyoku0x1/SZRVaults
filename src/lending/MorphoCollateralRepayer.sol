@@ -4,7 +4,7 @@ pragma solidity 0.8.30;
 import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
 import { ReentrancyGuard } from "solady/utils/ReentrancyGuard.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
-import { IHyperCoreOracle } from "../interfaces/IHyperCoreOracle.sol";
+import { IPriceOracle } from "../interfaces/IPriceOracle.sol";
 import { IIndexPool } from "../interfaces/IIndexPool.sol";
 import { IIndexPoolFactory } from "../interfaces/IIndexPoolFactory.sol";
 import { IMorpho, IMorphoVault } from "../interfaces/IMorpho.sol";
@@ -27,7 +27,7 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
 
     struct CollateralConfig {
         bool active;
-        IHyperCoreOracle oracle;
+        IPriceOracle oracle;
         address overflowVault;
         uint16 maxSlippageBps;
         uint16 keeperBountyBps;
@@ -109,7 +109,7 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
     /// `morpho.setAuthorization(address(this), true)`.
     function configure(
         IMorpho.MarketParams calldata marketParams,
-        IHyperCoreOracle oracle,
+        IPriceOracle oracle,
         uint16 maxSlippageBps,
         uint16 keeperBountyBps,
         uint256 minYieldShares,
@@ -240,7 +240,7 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
         address loanToken,
         uint256 yieldShares,
         address borrower,
-        IHyperCoreOracle oracle,
+        IPriceOracle oracle,
         uint16 maxSlippageBps
     ) internal returns (uint256 loanOut) {
         address[] memory tokens = IIndexPool(indexPool).tokens();
@@ -279,7 +279,7 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
         address loanToken,
         uint256 amount,
         address borrower,
-        IHyperCoreOracle oracle
+        IPriceOracle oracle
     ) internal returns (uint256 got, uint256 usd) {
         bool swapped;
         (swapped, got) = _trySwap(pool, token, loanToken, amount);

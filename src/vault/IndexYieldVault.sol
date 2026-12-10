@@ -135,8 +135,6 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
     event MinHarvestSharesSet(uint256 newMinHarvestShares);
 
     constructor(Config memory cfg) {
-        if (cfg.indexPool == address(0)) revert ZeroAddress();
-        if (cfg.strategy == address(0)) revert ZeroAddress();
         if (cfg.curator == address(0)) revert ZeroAddress();
         if (cfg.rewardPeriod < MIN_REWARD_PERIOD) revert InvalidRewardPeriod();
         if (cfg.rewardPeriod > MAX_REWARD_PERIOD) revert InvalidRewardPeriod();
@@ -171,7 +169,6 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
         returns (IIndexPools pools_, uint256 poolId_)
     {
         pools_ = IIndexPools(IIndexShare(share).pools());
-        if (address(pools_) == address(0)) revert ZeroAddress();
         poolId_ = pools_.idOf(share);
         if (poolId_ == 0) revert UnknownPool();
         if (pools_.idOf(out) != 0) revert ShareAsOutput();
@@ -279,7 +276,6 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
         _checkpoint();
         uint256 supply = totalSupply();
         shares = assets.fullMulDiv(supply, principalShares);
-        if (shares == 0) revert ZeroAmount();
         if (supply + shares > depositCap) revert DepositCapExceeded();
         _pull(indexPool, assets);
         principalShares += assets;
@@ -299,7 +295,6 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
         uint256 supply = totalSupply();
         if (supply + shares > depositCap) revert DepositCapExceeded();
         assets = shares.fullMulDivUp(principalShares, supply);
-        if (assets == 0) revert ZeroAmount();
         _pull(indexPool, assets);
         principalShares += assets;
         _mint(receiver, shares);
@@ -319,7 +314,6 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
         _collect();
         _checkpoint();
         shares = assets.fullMulDivUp(supply, principalShares);
-        if (shares == 0) revert ZeroAmount();
         if (msg.sender != owner) _spendAllowance(owner, msg.sender, shares);
         _burn(owner, shares);
         principalShares -= assets;
@@ -341,7 +335,6 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
         _checkpoint();
         if (msg.sender != owner) _spendAllowance(owner, msg.sender, shares);
         assets = shares.fullMulDiv(principalShares, supply);
-        if (assets == 0) revert ZeroAmount();
         _burn(owner, shares);
         principalShares -= assets;
         indexPool.safeTransfer(receiver, assets);
@@ -361,7 +354,6 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
         _collect();
         _checkpoint();
         assets = shares.fullMulDiv(principalShares, supply);
-        if (assets == 0) revert ZeroAmount();
         _burn(msg.sender, shares);
         principalShares -= assets;
         indexPool.safeTransfer(receiver, assets);
@@ -385,9 +377,9 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
     /// @notice Permissionless harvest of the full balance of every fee token but `outputToken`.
     /// Approves them to `strategy`, which pulls what it uses; pays any keeper bounty out of
     /// returned `outputToken` and streams the net proceeds to shareholders.
-    /// @dev Reads and hands over every fee token, so one token whose `balanceOf` or transfer
-    /// reverts (paused, blocklisted, out of gas) makes this overload revert. Keepers then use
-    /// the `maxAmounts` overload with a 0 for that token.
+    /// @dev Collects, reads and hands over every fee token, so one token that cannot be
+    /// collected or moved (paused, blocklisted) makes every harvest revert. A token whose
+    /// `balanceOf` alone fails can be skipped with a 0 in the `maxAmounts` overload.
     function harvest(bytes calldata strategyData)
         external
         nonReentrant
@@ -402,7 +394,7 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
 
     /// @notice As `harvest`, handing over at most `maxAmounts[i]` of fee token `i` (aligned with
     /// `feeTokens()`). Lets keepers work through a backlog larger than the pool's swap depth in
-    /// pieces, or skip a token that cannot move with a 0 (its balance is then not even read).
+    /// pieces, or skip with a 0 a token whose `balanceOf` fails (it is then not read).
     function harvest(uint256[] calldata maxAmounts, bytes calldata strategyData)
         external
         nonReentrant
@@ -474,10 +466,8 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
 
     function convertToShares(uint256 assets) public view returns (uint256) {
         uint256 supply = totalSupply();
-        uint256 live = totalAssets();
         if (supply == 0) return assets;
-        if (live == 0) return assets;
-        return assets.fullMulDiv(supply, live);
+        return assets.fullMulDiv(supply, totalAssets());
     }
 
     function convertToAssets(uint256 shares) public view returns (uint256) {
@@ -494,7 +484,6 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
         if (supply == 0) return 0;
         if (supply >= depositCap) return 0;
         uint256 room = depositCap - supply;
-        if (room == type(uint256).max) return type(uint256).max;
         return room.fullMulDiv(totalAssets(), supply);
     }
 
@@ -527,10 +516,8 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
 
     function previewWithdraw(uint256 assets) external view returns (uint256) {
         uint256 supply = totalSupply();
-        uint256 live = totalAssets();
         if (supply == 0) return assets;
-        if (live == 0) return assets;
-        return assets.fullMulDivUp(supply, live);
+        return assets.fullMulDivUp(supply, totalAssets());
     }
 
     function previewRedeem(uint256 shares) external view returns (uint256) {
@@ -728,12 +715,11 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
             let ptr := mload(0x40)
             mstore(ptr, 0x70a0823100000000000000000000000000000000000000000000000000000000)
             mstore(add(ptr, 4), address())
-            mstore(add(ptr, 0x24), 0)
             ok := staticcall(cap, token, ptr, 0x24, add(ptr, 0x24), 0x20)
             ok := and(ok, iszero(lt(returndatasize(), 0x20)))
             amount := mload(add(ptr, 0x24))
         }
+        // `amount` is meaningless when `ok` is false; the only caller returns first.
         if (amount > MAX_BALANCE) ok = false;
-        if (!ok) amount = 0;
     }
 }

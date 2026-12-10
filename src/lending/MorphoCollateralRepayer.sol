@@ -207,7 +207,6 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
             marketParams.collateralToken,
             marketParams.loanToken,
             yieldShares,
-            borrower,
             cfg.oracle,
             cfg.maxSlippageBps
         );
@@ -235,7 +234,6 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
         address indexPool,
         address loanToken,
         uint256 yieldShares,
-        address borrower,
         IPriceOracle oracle,
         uint16 maxSlippageBps
     ) internal returns (uint256 loanOut) {

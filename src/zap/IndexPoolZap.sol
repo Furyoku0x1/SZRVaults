@@ -257,11 +257,9 @@ contract IndexPoolZap is ReentrancyGuard {
         for (uint256 index; index < tokens.length; index++) {
             if (index == targetIdx) continue;
             if (exited[index] == 0) continue;
-            try pools.quoteSwap(id, tokens[index], resolvedOut, exited[index], true) returns (
-                uint256, uint256 quoted
-            ) {
-                amountOut += quoted;
-            } catch { }
+            (, uint256 quoted) =
+                pools.quoteSwap(id, tokens[index], resolvedOut, exited[index], true);
+            amountOut += quoted;
         }
     }
 
@@ -439,15 +437,13 @@ contract IndexPoolZap is ReentrancyGuard {
             if (index == outIdx) continue;
             uint256 amt = exited[index];
             if (amt == 0) continue;
-            (bool ok, uint256 got) =
-                _trySwapToTarget(id, fees[index], resolvedOut, amt, deadline);
-            if (ok) {
-                totalOut += got;
-            } else {
-                // Forward dust below `MIN_TRADE` (or a token the pool cannot swap) directly so
-                // the exit never reverts or strands.
+            if (index >= tokens.length) {
                 fees[index].safeTransfer(receiver, amt);
+                continue;
             }
+            // A leg the pool refuses (dust below `MIN_TRADE` included) reverts the exit.
+            (, uint256 got) = _swap(id, fees[index], resolvedOut, amt, deadline);
+            totalOut += got;
         }
         if (totalOut != 0) _sendOrUnwrap(tokenOut, receiver, totalOut);
     }
@@ -476,24 +472,6 @@ contract IndexPoolZap is ReentrancyGuard {
             uint256 afterBal = fees[index].balanceOf(address(this));
             if (afterBal > before[index]) exited[index] = afterBal - before[index];
         }
-    }
-
-    function _trySwapToTarget(
-        uint256 id,
-        address tokenIn,
-        address tokenOut,
-        uint256 amountIn,
-        uint256 deadline
-    ) internal returns (bool ok, uint256 amountOut) {
-        try pools.quoteSwap(id, tokenIn, tokenOut, amountIn, true) returns (
-            uint256, uint256 quoted
-        ) {
-            if (quoted == 0) return (false, 0);
-        } catch {
-            return (false, 0);
-        }
-        (, amountOut) = _swap(id, tokenIn, tokenOut, amountIn, deadline);
-        return (true, amountOut);
     }
 
     /// @dev One-step exact-in swap on pool `id`, approval cleared after. No pool minimum: the

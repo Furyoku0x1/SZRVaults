@@ -241,7 +241,7 @@ contract IndexPoolZapTest is PoolsWorld {
     /// A small exit from a pool whose second token is worth almost nothing per wei: the
     /// 1e5 wei of it that exits is below the singleton's `MIN_TRADE` (1e6), so the pool cannot
     /// swap it. It is forwarded raw instead of reverting.
-    function test_zapExitForwardsDustBelowMinTradeInsteadOfReverting() public {
+    function test_zapExitRevertsOnDustBelowMinTrade() public {
         PoolsToken dust = new PoolsToken();
         dust.mint(address(this), 1e11);
         address[] memory toks = new address[](2);
@@ -261,17 +261,9 @@ contract IndexPoolZapTest is PoolsWorld {
         share.transfer(alice, shares);
         vm.startPrank(alice);
         share.approve(address(zap), shares);
-        uint256 out =
-            zap.zapExit(address(share), shares, address(usdc), 0, alice, block.timestamp);
+        vm.expectRevert(bytes4(keccak256("TradeTooSmall()")));
+        zap.zapExit(address(share), shares, address(usdc), 0, alice, block.timestamp);
         vm.stopPrank();
-
-        assertEq(out, exited[1 - dustIdx]);
-        assertEq(usdc.balanceOf(alice), out);
-        assertEq(dust.balanceOf(alice), exited[dustIdx], "dust forwarded raw");
-        assertEq(dust.balanceOf(address(zap)), 0);
-        assertEq(share.balanceOf(address(zap)), 0);
-        _assertZero(pools.earned(pid, address(zap)), "Z1");
-        _assertZapClean();
     }
 
     function testFuzz_zapJoinAndExitLeavesZeroBalanceAndApprovals(uint96 rawUsdc) public {
@@ -340,47 +332,26 @@ contract IndexPoolZapTest is PoolsWorld {
         vm.stopPrank();
     }
 
-    /// The vault's collect failed for a token that blocks the vault (not the zap): the fees of
-    /// that token travel with the redeemed shares to the zap, which collects them and pays them
-    /// to the receiver. The vault keeps the rest of what it is owed.
-    function test_zapRedeemFromVaultWhoseCollectFailed() public {
+    /// A vault that cannot collect one fee token blocks the zap's redeem through it.
+    function test_zapRedeemRevertsWhileVaultCannotCollect() public {
         (uint256 pid, address[] memory toks, IndexYieldVault v) = _vaultOnBlockablePool();
-        ERC20 share = _share(pid);
 
         _fund(alice, toks, 1e30);
         vm.startPrank(alice);
         ERC20(toks[0]).approve(address(zap), 2_000e18);
-        (uint256 idxShares, uint256 vShares) = zap.zapDepositVault(
+        (, uint256 vShares) = zap.zapDepositVault(
             address(v), toks[0], 2_000e18, new uint256[](0), 1, alice, block.timestamp
         );
         vm.stopPrank();
 
         _accrueFees(pid);
-        uint256[] memory owed = pools.earned(pid, address(v));
-        uint256 moved = owed[0] * idxShares / v.principalShares();
         vm.prank(alice);
         v.approve(address(zap), vShares);
 
-        // The same redeem while the vault can collect: nothing travels.
-        uint256 snapshot = vm.snapshotState();
-        vm.prank(alice);
-        (, uint256 honest) =
-            zap.zapRedeemVault(address(v), vShares, toks[0], 0, bob, block.timestamp);
-        vm.revertToState(snapshot);
-
         BlockableToken(toks[0]).setBlocked(address(v), true);
         vm.prank(alice);
-        (, uint256 out) =
-            zap.zapRedeemVault(address(v), vShares, toks[0], 0, bob, block.timestamp);
-
-        assertGt(moved, 0);
-        assertEq(out, honest + moved, "the stuck fees reached the receiver");
-        assertEq(ERC20(toks[0]).balanceOf(bob), out);
-        assertEq(pools.earned(pid, address(v))[0], owed[0] - moved, "the vault keeps the rest");
-        assertEq(ERC20(toks[1]).balanceOf(address(v)), owed[1], "the retry collected token 1");
-        _assertZero(pools.earned(pid, address(zap)), "Z1");
-        _assertZero(_balancesOf(toks, address(zap)), "Z1");
-        assertEq(share.balanceOf(address(zap)), 0, "Z1");
+        vm.expectRevert();
+        zap.zapRedeemVault(address(v), vShares, toks[0], 0, bob, block.timestamp);
     }
 
     /// A vault over a pool of two `BlockableToken`s, seeded with 1,000 shares.

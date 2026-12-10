@@ -307,10 +307,7 @@ contract MorphoVaultRepayer is ReentrancyGuard {
         returns (uint256 loanReceived)
     {
         uint256 loanBefore = loanToken.balanceOf(address(this));
-        try IMorphoVault(shareToken).redeem(toRedeem, address(this), address(this)) { }
-        catch {
-            revert LendingVaultIlliquid();
-        }
+        IMorphoVault(shareToken).redeem(toRedeem, address(this), address(this));
         loanReceived = loanToken.balanceOf(address(this)) - loanBefore;
         // A chunk worth less than one loan-token unit would burn shares for nothing.
         if (loanReceived == 0) revert RedeemedNothing();
@@ -345,11 +342,10 @@ contract MorphoVaultRepayer is ReentrancyGuard {
         toRedeem = callerCap < target ? callerCap : target;
         // Standard ERC-4626 vaults report available liquidity via `maxRedeem`. Morpho Vault V2
         // may return 0 by design even when liquid, so only clamp when `cap > 0`.
-        try IMorphoVault(shareToken).maxRedeem(address(this)) returns (uint256 cap) {
-            if (cap != 0) {
-                if (cap < toRedeem) toRedeem = cap;
-            }
-        } catch { }
+        uint256 cap = IMorphoVault(shareToken).maxRedeem(address(this));
+        if (cap != 0) {
+            if (cap < toRedeem) toRedeem = cap;
+        }
     }
 
     function _repayAndOverflow(UserPosition storage pos, address user, uint256 loanAmount)
@@ -449,10 +445,8 @@ contract MorphoVaultRepayer is ReentrancyGuard {
     {
         address rewardTok = IIndexYieldVault(vault).outputToken();
         if (rewardTok == loanToken) return false;
-        try IMorphoVault(rewardTok).asset() returns (address underlying) {
-            if (underlying == loanToken) return true;
-        } catch { }
-        revert IncompatibleReward();
+        if (IMorphoVault(rewardTok).asset() != loanToken) revert IncompatibleReward();
+        return true;
     }
 
     function _pullExact(address token, uint256 amount) internal {

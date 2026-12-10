@@ -63,10 +63,6 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
     error OracleSlippage(uint256 actual, uint256 minimum);
     error NothingConverted();
     error ZeroCollateral();
-    error SwapRefused(address token);
-
-    /// Largest refused swap leg, in 1e18 USD, handed back to the borrower instead of reverting.
-    uint256 internal constant MAX_RETURNED_USD = 1e18;
 
     event CollateralRepayConfigured(
         address indexed borrower,
@@ -126,7 +122,7 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
                 revert InvalidOverflowVault();
             }
         }
-        (bool ok, uint256 idx) = _safeReadGrowthIndex(marketParams.collateralToken);
+        (bool ok, uint256 idx) = _readGrowthIndex(marketParams.collateralToken);
         if (!ok) revert PoolNotReady();
 
         bytes32 id = keccak256(abi.encode(marketParams));
@@ -173,7 +169,7 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
         if (!cfg.active) return 0;
         (,, uint128 collateral) = morpho.position(id, borrower);
         if (collateral == 0) return 0;
-        (bool ok, uint256 current) = _safeReadGrowthIndex(marketParams.collateralToken);
+        (bool ok, uint256 current) = _readGrowthIndex(marketParams.collateralToken);
         if (!ok) return 0;
         if (current <= cfg.lastGrowthIndex) return 0;
         return _yieldBase(collateral, cfg.lastCollateral)
@@ -194,7 +190,7 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
         if (!morpho.isAuthorized(borrower, address(this))) revert NotAuthorized();
 
         (,, uint128 collateral) = morpho.position(id, borrower);
-        (bool ok, uint256 current) = _safeReadGrowthIndex(marketParams.collateralToken);
+        (bool ok, uint256 current) = _readGrowthIndex(marketParams.collateralToken);
         if (!ok) revert PoolNotReady();
         if (current <= cfg.lastGrowthIndex) revert NoGrowth();
 
@@ -255,7 +251,7 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
                 continue;
             }
             (uint256 got, uint256 usd) =
-                _swapLeg(indexPool, tokens[index], loanToken, exited[index], borrower, oracle);
+                _swapLeg(indexPool, tokens[index], loanToken, exited[index], oracle);
             swappedOut += got;
             swappedUsd += usd;
         }
@@ -271,26 +267,17 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
         if (swappedOut < minimum) revert OracleSlippage(swappedOut, minimum);
     }
 
-    /// @dev Swaps one exited leg into `loanToken`. A leg the pool refuses is still the
-    /// borrower's, so it is handed back rather than left in this contract.
+    /// @dev Swaps one exited leg into `loanToken`. A leg the pool refuses (dust included)
+    /// reverts the repay.
     function _swapLeg(
         address pool,
         address token,
         address loanToken,
         uint256 amount,
-        address borrower,
         IPriceOracle oracle
     ) internal returns (uint256 got, uint256 usd) {
-        bool swapped;
-        (swapped, got) = _trySwap(pool, token, loanToken, amount);
+        got = _swap(pool, token, loanToken, amount);
         usd = oracle.valueUsd(token, amount);
-        if (!swapped) {
-            // Collateral was already withdrawn for this leg; returning a real amount unswapped
-            // would lower the position's health without repaying anything.
-            if (usd >= MAX_RETURNED_USD) revert SwapRefused(token);
-            token.safeTransfer(borrower, amount);
-            return (0, 0);
-        }
     }
 
     function _exitExact(address pool, address[] memory tokens, uint256 shares)
@@ -312,22 +299,14 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
         }
     }
 
-    function _trySwap(address pool, address tokenIn, address tokenOut, uint256 amountIn)
+    function _swap(address pool, address tokenIn, address tokenOut, uint256 amountIn)
         internal
-        returns (bool swapped, uint256 amountOut)
+        returns (uint256 amountOut)
     {
-        try IIndexPool(pool).quoteSwap(tokenIn, tokenOut, amountIn, true) returns (
-            uint256, uint256 quoted
-        ) {
-            if (quoted == 0) return (false, 0);
-        } catch {
-            return (false, 0);
-        }
         tokenIn.safeApproveWithRetry(pool, amountIn);
         (, amountOut) = IIndexPool(pool)
             .swap(tokenIn, tokenOut, amountIn, true, 0, address(this), block.timestamp);
         tokenIn.safeApprove(pool, 0);
-        return (true, amountOut);
     }
 
     function _applyRepayAndOverflow(
@@ -378,19 +357,9 @@ contract MorphoCollateralRepayer is ReentrancyGuard {
         return (debtRepaid, 0);
     }
 
-    function _safeReadGrowthIndex(address pool) internal view returns (bool ok, uint256 idx) {
-        uint256 supply;
-        try IIndexPool(pool).totalSupply() returns (uint256 s) {
-            supply = s;
-        } catch {
-            return (false, 0);
-        }
-        if (supply < MIN_POOL_SUPPLY) return (false, 0);
-        try IIndexPool(pool).growthIndex() returns (uint256 value) {
-            if (value == 0) return (false, 0);
-            return (true, value);
-        } catch {
-            return (false, 0);
-        }
+    function _readGrowthIndex(address pool) internal view returns (bool ok, uint256 idx) {
+        if (IIndexPool(pool).totalSupply() < MIN_POOL_SUPPLY) return (false, 0);
+        idx = IIndexPool(pool).growthIndex();
+        ok = idx != 0;
     }
 }

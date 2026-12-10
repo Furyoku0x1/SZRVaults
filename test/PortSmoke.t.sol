@@ -93,13 +93,6 @@ contract MintingAdapter is ISwapAdapter {
     function checkRoute(address, address, bytes calldata) external pure { }
 }
 
-/// @notice One hop in front of the vault, as a router or multisig would be.
-contract Forwarder {
-    function forward(address target, bytes calldata data) external returns (bool ok) {
-        (ok,) = target.call(data);
-    }
-}
-
 /// @notice A pool token whose `balanceOf` costs over 60,000 gas.
 contract HeavyBalanceToken is PoolsToken {
     function balanceOf(address owner) public view override returns (uint256) {
@@ -112,7 +105,6 @@ contract HeavyBalanceToken is PoolsToken {
 /// @notice Shared setup: a vault over a pool whose shares are held 1,000e18 by the vault
 /// (Bob 400e18 seeded, Alice 600e18 deposited, plus the dead shares).
 contract PortWorld is PoolsWorld {
-    uint256 internal constant TX_LIMIT = 16_777_216;
     uint256 internal constant BOB_SHARES = 400e18;
     uint256 internal constant ALICE_SHARES = 600e18;
 
@@ -262,46 +254,22 @@ contract PortSmokeTest is PortWorld {
         share.transfer(dave, 9000e18);
         vm.startPrank(dave);
         share.approve(address(vault), type(uint256).max);
-        vm.expectRevert(IndexYieldVault.CollectFailed.selector);
+        vm.expectRevert();
         vault.deposit(9000e18, dave);
-        vm.expectRevert(IndexYieldVault.CollectFailed.selector);
+        vm.expectRevert();
         vault.mint(9000e18, dave);
         vm.stopPrank();
     }
 
-    /// Row 6: redeem works with a paused token; the other token is collected by the retry;
-    /// the leaver takes `earned * 400 / 1000` of the stuck token only.
-    function test_row6_redeemWithPausedToken() public {
+    /// Row 6: a fee token that cannot be paid blocks redeem too.
+    function test_row6_redeemRevertsWhilePaused() public {
         _accrueFees(id);
-        uint256[] memory owed = pools.earned(id, address(vault));
-        uint256 held = vault.principalShares();
         PoolsToken(list[0]).setMode(PoolsToken.Mode.Paused);
-        assertFalse(vault.collectFees(), "best effort reports the failure");
+        vm.expectRevert();
+        vault.collectFees();
         vm.prank(bob);
+        vm.expectRevert();
         vault.redeem(BOB_SHARES, bob, bob);
-        uint256[] memory bobOwed = pools.earned(id, bob);
-        assertEq(bobOwed[0], owed[0] * BOB_SHARES / held, "stuck token travels pro rata");
-        assertEq(bobOwed[1], 0, "collected token does not");
-        assertEq(ERC20(list[1]).balanceOf(address(vault)), owed[1], "retry collected it");
-    }
-
-    function test_redeemWithGasBurningToken() public {
-        _accrueFees(id);
-        uint256[] memory owed = pools.earned(id, address(vault));
-        PoolsToken(list[0]).setMode(PoolsToken.Mode.Burn);
-        vm.prank(bob);
-        vault.redeem{ gas: TX_LIMIT }(BOB_SHARES, bob, bob);
-        assertEq(share.balanceOf(bob), BOB_SHARES);
-        assertEq(pools.earned(id, address(vault))[1], 0, "retry collected the other token");
-        assertEq(ERC20(list[1]).balanceOf(address(vault)), owed[1], "to the unit");
-    }
-
-    function test_starvedCollectReverts() public {
-        _accrueFees(id);
-        uint256 cap = vault.collectGasAll();
-        vm.prank(bob);
-        vm.expectRevert(IndexYieldVault.InsufficientGas.selector);
-        vault.redeem{ gas: cap }(BOB_SHARES, bob, bob);
     }
 
     // ---------------------------------------------------------------- collect and harvest
@@ -310,7 +278,7 @@ contract PortSmokeTest is PortWorld {
         _accrueFees(id);
         (address[] memory tokens, uint256[] memory due) = vault.harvestable();
         uint256[] memory owed = pools.earned(id, address(vault));
-        assertTrue(vault.collectFees());
+        vault.collectFees();
         _assertZero(pools.earned(id, address(vault)), "collected");
         uint256 total;
         for (uint256 i; i < 2; i++) {
@@ -378,7 +346,7 @@ contract PortSmokeTest is PortWorld {
         uint256[] memory owed = pools.earned(id, address(v));
         PoolsToken(list[0]).setMode(PoolsToken.Mode.Paused);
         share.approve(address(v), type(uint256).max);
-        vm.expectRevert(IndexYieldVault.CollectFailed.selector);
+        vm.expectRevert();
         v.seed(1000e18, bob);
         PoolsToken(list[0]).setMode(PoolsToken.Mode.Normal);
         v.seed(1000e18, bob);
@@ -714,310 +682,5 @@ contract PortZapTest is PortWorld {
     function _plainToken(uint256 outer, address innerShare) internal view returns (address) {
         address[] memory list = pools.tokens(outer);
         return list[0] == innerShare ? list[1] : list[0];
-    }
-}
-
-/// @notice Gas behind the vault's collect caps (spec 9, addendum 2) and the liveness bound.
-/// Run under `FOUNDRY_PROFILE=amsterdam` for the numbers that set the caps.
-contract PortGasTest is PortWorld {
-    address internal holder = makeAddr("holder");
-
-    /// Worst state for a holder's collect: it holds none of the tokens, has earned on every
-    /// token, and a donation is being released on every token.
-    function _worstState(uint256 count) internal returns (uint256 id, address[] memory list) {
-        id = _pool(count);
-        list = pools.tokens(id);
-        _share(id).transfer(holder, START_SHARES / 10);
-        _accrueFees(id);
-        _donateAll(id, list, 1000e18);
-        vm.warp(block.timestamp + 1 hours);
-        _accrueFees(id);
-        vm.warp(block.timestamp + 1 hours);
-    }
-
-    function _probe(uint256 id, address[] memory list, uint256 gas) internal returns (bool ok) {
-        uint256 snapshot = vm.snapshotState();
-        vm.prank(holder);
-        (ok,) = address(pools).call{ gas: gas }(abi.encodeCall(IIndexPools.collect, (id, list)));
-        vm.revertToState(snapshot);
-    }
-
-    /// The least forwarded gas at which `collect` succeeds, by bisection.
-    function _least(uint256 id, address[] memory list) internal returns (uint256 high) {
-        uint256 low = 10_000;
-        high = 16_000_000;
-        assertTrue(_probe(id, list, high), "upper bound passes");
-        while (low + 1 < high) {
-            uint256 middle = (low + high) / 2;
-            if (_probe(id, list, middle)) high = middle;
-            else low = middle;
-        }
-    }
-
-    function _measure(uint256 count) internal returns (uint256 all, uint256 one) {
-        (uint256 id, address[] memory list) = _worstState(count);
-        all = _least(id, list);
-        address[] memory single = new address[](1);
-        for (uint256 i; i < count; i++) {
-            single[0] = list[i];
-            uint256 used = _least(id, single);
-            if (used > one) one = used;
-        }
-    }
-
-    /// Prints the table and holds each cap to at least 1.5 times the measurement.
-    function test_measureCollectGas() public {
-        (uint256 all2, uint256 one2) = _measure(2);
-        (uint256 all8, uint256 one8) = _measure(8);
-        console2.log("collect: least forwarded gas that succeeds, worst state (need / cap)");
-        console2.log("  all of 2", all2, _capAll(2));
-        console2.log("  all of 8", all8, _capAll(8));
-        console2.log("  one of 2", one2, _capOne());
-        console2.log("  one of 8", one8, _capOne());
-        assertGe(_capAll(2) * 2, 3 * all2, "2-token cap at least 1.5x the measurement");
-        assertGe(_capAll(8) * 2, 3 * all8, "8-token cap at least 1.5x the measurement");
-        assertGe(_capOne() * 2, 3 * one8, "one-token cap at least 1.5x, 8 tokens");
-        assertGe(_capOne() * 2, 3 * one2, "one-token cap at least 1.5x, 2 tokens");
-    }
-
-    /// The worst state on 8 heavier tokens: `slots` new slots on a first transfer to each
-    /// receiver and `gas` burned per transfer, set after the pool is running.
-    function _measureHeavy(uint256 slots, uint256 gas)
-        internal
-        returns (uint256 all, uint256 one)
-    {
-        address[] memory list = _heavyTokens(8);
-        uint256 id = _createPool(list, _equalWeights(8), FEE);
-        _share(id).transfer(holder, START_SHARES / 10);
-        _accrueFees(id);
-        _donateAll(id, list, 1000e18);
-        vm.warp(block.timestamp + 1 hours);
-        _accrueFees(id);
-        vm.warp(block.timestamp + 1 hours);
-        _setExtra(list, slots, gas);
-        all = _least(id, list);
-        address[] memory single = new address[](1);
-        for (uint256 i; i < 8; i++) {
-            single[0] = list[i];
-            uint256 used = _least(id, single);
-            if (used > one) one = used;
-        }
-    }
-
-    /// Heavier real tokens: the all-token cap must survive +300,000 gas per transfer (and so
-    /// two extra new slots) on a first-ever collect of 8 tokens with donations releasing.
-    function test_measureHeavyCollectGas() public {
-        uint256 capAll = _capAll(8);
-        uint256 capOne = _capOne();
-        console2.log("8 heavier tokens, worst state: need all / need one (caps", capAll, capOne);
-        (uint256 all, uint256 one) = _measureHeavy(1, 0);
-        console2.log("  +1 new slot per receiver", all, one);
-        (uint256 all2, uint256 one2) = _measureHeavy(2, 0);
-        console2.log("  +2 new slots per receiver", all2, one2);
-        (uint256 all3, uint256 one3) = _measureHeavy(0, 300_000);
-        console2.log("  +300,000 gas per transfer", all3, one3);
-        (uint256 all4, uint256 one4) = _measureHeavy(0, 400_000);
-        console2.log("  +400,000 gas per transfer", all4, one4);
-        assertGe(capAll, all2, "all-token try survives two extra slots");
-        assertGe(capAll, all3, "all-token try survives +300,000 gas per transfer");
-        assertGe(capOne, one, "single try survives one extra slot");
-    }
-
-    mapping(uint256 key => uint256) internal scratch;
-
-    /// A vault over 8 heavier tokens in the worst collect state, nothing collected yet.
-    function _heavyVault() internal returns (IndexYieldVault v, address[] memory list) {
-        list = _heavyTokens(8);
-        uint256 id = _createPool(list, _equalWeights(8), FEE);
-        v = _vault(id, address(new PoolsToken()));
-        _fill(id, v);
-        _accrueFees(id);
-        _donateAll(id, list, 1000e18);
-        vm.warp(block.timestamp + 1 hours);
-    }
-
-    /// +1 and +2 new slots per transfer pass the all-token try of a first-ever capped collect.
-    function test_heavierTokensPassAllTokenTry() public {
-        for (uint256 slots = 1; slots <= 2; slots++) {
-            (IndexYieldVault v, address[] memory list) = _heavyVault();
-            _setExtra(list, slots, 0);
-            assertTrue(v.collectFees(), "all-token try succeeded");
-            _assertZero(pools.earned(v.poolId(), address(v)), "everything collected");
-        }
-    }
-
-    /// Tokens so heavy that even the single tries fail: the capped collect takes nothing, a
-    /// strict deposit (all gas) collects everything, and later capped collects succeed.
-    function test_singleTriesFailThenStrictDepositCollects() public {
-        uint256 before = gasleft();
-        scratch[block.timestamp + 7] = 1;
-        uint256 slotCost = before - gasleft();
-        (IndexYieldVault v, address[] memory list) = _heavyVault();
-        uint256 id = v.poolId();
-        _setExtra(list, v.COLLECT_GAS_ONE() / slotCost + 1, 0);
-        assertFalse(v.collectFees(), "every capped try failed");
-        uint256[] memory owed = pools.earned(id, address(v));
-        for (uint256 i; i < 8; i++) {
-            assertGt(owed[i], 0, "nothing was collected");
-        }
-        _share(id).transfer(carol, 100e18);
-        vm.startPrank(carol);
-        _share(id).approve(address(v), 100e18);
-        v.deposit(100e18, carol);
-        vm.stopPrank();
-        // What remains earned is Carol's own fees, which came in with her shares (row 3).
-        uint256[] memory held = _balances(list, address(v));
-        for (uint256 i; i < 8; i++) {
-            assertEq(held[i], owed[i], "strict deposit collected everything owed");
-        }
-        _accrueFees(id);
-        assertTrue(v.collectFees(), "later capped collects succeed");
-        _assertZero(pools.earned(id, address(v)), "and collect everything");
-    }
-
-    function _capAll(uint256 count) internal returns (uint256) {
-        IndexYieldVault v = _vault(_pool(count), address(new PoolsToken()));
-        return v.collectGasAll();
-    }
-
-    function _capOne() internal returns (uint256) {
-        IndexYieldVault v = _vault(_pool(2), address(new PoolsToken()));
-        return v.COLLECT_GAS_ONE();
-    }
-
-    /// Liveness: with all 8 fee tokens burning gas, a redeem to a first-time receiver still
-    /// fits in one transaction, and so does the static bound, all in the worst state (fees
-    /// earned and a donation releasing on every token).
-    function test_livenessBound8Tokens() public {
-        uint256 id = _pool(8);
-        address[] memory list = pools.tokens(id);
-        IndexYieldVault v = _vault(id, address(new PoolsToken()));
-        _fill(id, v);
-        _accrueFees(id);
-        _donateAll(id, list, 1000e18);
-        vm.warp(block.timestamp + 1 hours);
-        address fresh = makeAddr("fresh");
-
-        uint256 snapshot = vm.snapshotState();
-        uint256 honest = _redeemGas(v, fresh, TX_LIMIT);
-        _assertZero(pools.earned(id, address(v)), "8-token capped collect succeeded");
-        vm.revertToState(snapshot);
-        v.collectFees();
-        uint256 rest = _redeemGas(v, fresh, TX_LIMIT);
-        vm.revertToState(snapshot);
-
-        for (uint256 i; i < list.length; i++) {
-            PoolsToken(list[i]).setMode(PoolsToken.Mode.Burn);
-        }
-        uint256 burning = _redeemGas(v, fresh, TX_LIMIT);
-        uint256 bound = v.collectGasAll() + 8 * v.COLLECT_GAS_ONE() + rest;
-        console2.log("redeem gas, 8 tokens, worst state");
-        console2.log("  honest (collects all)", honest);
-        console2.log("  nothing owed (rest of a redeem)", rest);
-        console2.log("  all 8 burning", burning);
-        console2.log("  static bound collectGasAll + 8 * ONE + rest", bound);
-        assertEq(_share(id).balanceOf(fresh), BOB_SHARES, "redeem went through");
-        assertLt(burning, TX_LIMIT, "burning redeem fits");
-        assertLt(bound, TX_LIMIT, "liveness bound");
-    }
-
-    function _redeemGas(IndexYieldVault v, address to, uint256 gas)
-        internal
-        returns (uint256 used)
-    {
-        uint256 start = gasleft();
-        vm.prank(bob);
-        v.redeem{ gas: gas }(BOB_SHARES, to, bob);
-        used = start - gasleft();
-    }
-
-    /// The reviewer's state: a stream running from an earlier harvest, fresh `outputToken`
-    /// waiting to be booked, fees earned and a donation releasing on every token, an operator
-    /// redeeming on an allowance to a first-time receiver, and all 8 fee tokens burning gas.
-    function _hardestState() internal returns (IndexYieldVault v, address operator) {
-        uint256 id = _pool(8);
-        address[] memory list = pools.tokens(id);
-        PoolsToken outToken = new PoolsToken();
-        v = _vault(id, address(outToken));
-        _fill(id, v);
-        _accrueFees(id);
-        v.harvest("");
-        vm.warp(block.timestamp + 1 hours);
-        _accrueFees(id);
-        _donateAll(id, list, 1000e18);
-        vm.warp(block.timestamp + 1 hours);
-        outToken.mint(address(v), 1e18);
-        operator = makeAddr("operator");
-        vm.prank(bob);
-        v.approve(operator, BOB_SHARES);
-        for (uint256 i; i < list.length; i++) {
-            PoolsToken(list[i]).setMode(PoolsToken.Mode.Burn);
-        }
-    }
-
-    /// Both a direct call and a call through one forwarder fit in the transaction cap with
-    /// `SPARE` left over; logs what each used.
-    function test_livenessBoundWorstState8Tokens() public {
-        uint256 spare = 2_000_000;
-        (IndexYieldVault v, address operator) = _hardestState();
-        address fresh = makeAddr("fresh");
-        uint256 snapshot = vm.snapshotState();
-
-        uint256 start = gasleft();
-        vm.prank(operator);
-        v.redeem{ gas: TX_LIMIT - spare }(BOB_SHARES, fresh, bob);
-        uint256 direct = start - gasleft();
-        assertEq(_share(v.poolId()).balanceOf(fresh), BOB_SHARES, "direct redeem");
-        vm.revertToState(snapshot);
-
-        start = gasleft();
-        vm.prank(bob);
-        v.redeemAndClaim{ gas: TX_LIMIT - spare }(BOB_SHARES, fresh);
-        uint256 andClaim = start - gasleft();
-        vm.revertToState(snapshot);
-
-        Forwarder hop = new Forwarder();
-        vm.prank(bob);
-        v.approve(address(hop), BOB_SHARES);
-        bytes memory data = abi.encodeCall(IndexYieldVault.redeem, (BOB_SHARES, fresh, bob));
-        start = gasleft();
-        bool ok = hop.forward{ gas: TX_LIMIT - 21_000 - spare }(address(v), data);
-        uint256 forwarded = start - gasleft();
-        assertTrue(ok, "forwarded redeem");
-        assertEq(_share(v.poolId()).balanceOf(fresh), BOB_SHARES, "forwarded redeem");
-        console2.log("worst state, 8 tokens all burning: gas used");
-        console2.log("  redeem by operator", direct);
-        console2.log("  redeemAndClaim", andClaim);
-        console2.log("  redeem through forwarder", forwarded);
-    }
-
-    /// The least gas an honest redeem needs in the worst collect state: the capped try must
-    /// see `collectGasAll * 64 / 63 + margin` before it forwards.
-    function _honestMinimum(uint256 count) internal returns (uint256 high) {
-        uint256 id = _pool(count);
-        IndexYieldVault v = _vault(id, address(new PoolsToken()));
-        _fill(id, v);
-        _accrueFees(id);
-        _donateAll(id, pools.tokens(id), 1000e18);
-        vm.warp(block.timestamp + 1 hours);
-        bytes memory data =
-            abi.encodeCall(IndexYieldVault.redeem, (BOB_SHARES, makeAddr("fresh"), bob));
-        uint256 low = 100_000;
-        high = TX_LIMIT;
-        while (low + 1 < high) {
-            uint256 middle = (low + high) / 2;
-            uint256 snapshot = vm.snapshotState();
-            vm.prank(bob);
-            (bool ok,) = address(v).call{ gas: middle }(data);
-            vm.revertToState(snapshot);
-            if (ok) high = middle;
-            else low = middle;
-        }
-    }
-
-    function test_honestRedeemMinimumGas() public {
-        uint256 two = _honestMinimum(2);
-        uint256 eight = _honestMinimum(8);
-        console2.log("honest redeem, least gas that succeeds: 2 tokens", two, "8 tokens", eight);
     }
 }

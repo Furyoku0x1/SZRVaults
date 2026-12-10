@@ -39,7 +39,7 @@ interface IIndexYieldVault {
         external
         returns (uint256 assets, uint256 rewardPaid);
 
-    function collectFees() external returns (bool allCollected);
+    function collectFees() external;
     function harvest(uint256[] calldata maxAmounts, bytes calldata strategyData)
         external
         returns (uint256 outputReceived, uint256 keeperPaid);

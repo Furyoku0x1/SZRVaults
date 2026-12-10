@@ -33,8 +33,6 @@ abstract contract BaseAccumulationStrategy is IYieldStrategy, ReentrancyGuard {
     address public immutable deployer;
 
     address public vault;
-    /// Harvest dust per token whose swap the pool refused, retried on the next harvest.
-    mapping(address token => uint256) public carried;
     /// External swap route fixed at construction, so permissionless callers never choose it.
     bytes public swapRoute;
 
@@ -46,15 +44,11 @@ abstract contract BaseAccumulationStrategy is IYieldStrategy, ReentrancyGuard {
     error ZeroAmount();
     error OracleSlippage(uint256 actual, uint256 minimum);
     error NothingConverted();
-    error SwapRefused(address token);
     error UnspentInput(uint256 unspent);
     error NotRouteCurator();
     error RouteIsFixed();
     error UnknownPool();
     error LengthMismatch();
-
-    /// Largest refused swap leg, in 1e18 USD, that is carried forward instead of reverting.
-    uint256 internal constant MAX_CARRIED_USD = 1e18;
 
     event VaultBound(address indexed vault);
 
@@ -118,7 +112,7 @@ abstract contract BaseAccumulationStrategy is IYieldStrategy, ReentrancyGuard {
     }
 
     /// @dev Converts this harvest's pulled tokens into `quoteToken` on pool `id`. Only the amounts
-    /// in `received` (plus dust carried from earlier harvests) are touched, so balances the
+    /// in `received` are touched, so balances the
     /// strategy holds for other purposes never enter the swap or the slippage check.
     /// @return quoteTotal Quote pulled as fees plus all swap proceeds.
     /// @return swappedOut Swap proceeds only.
@@ -136,21 +130,10 @@ abstract contract BaseAccumulationStrategy is IYieldStrategy, ReentrancyGuard {
                 quoteTotal += received[index];
                 continue;
             }
-            uint256 amount = received[index] + carried[token];
+            uint256 amount = received[index];
             if (amount == 0) continue;
-            (bool swapped, uint256 outAmount) = _trySwapExactIn(id, token, quoteToken, amount);
-            if (!swapped) {
-                // Only dust may wait for a later harvest. A real amount the pool refuses
-                // (swap or outflow limit hit) would pile up and never clear, so the harvest
-                // fails and the keeper retries with fewer shares.
-                if (oracle.valueUsd(token, amount) >= MAX_CARRIED_USD) {
-                    revert SwapRefused(token);
-                }
-                carried[token] = amount;
-                continue;
-            }
-            carried[token] = 0;
-            swappedOut += outAmount;
+            // A leg the pool refuses (dust, swap or outflow limit) reverts the harvest.
+            swappedOut += _swapExactIn(id, token, quoteToken, amount);
             swappedUsd += oracle.valueUsd(token, amount);
         }
         quoteTotal += swappedOut;
@@ -164,22 +147,6 @@ abstract contract BaseAccumulationStrategy is IYieldStrategy, ReentrancyGuard {
     {
         if (swappedUsd == 0) return;
         _enforceOracleFloor(swappedUsd, quoteToken, swappedOut);
-    }
-
-    /// @dev Swaps `amountIn` of `tokenIn` for `tokenOut` on pool `id`, clearing approval
-    /// immediately afterward. Returns `(false, 0)` only when `quoteSwap` refuses (e.g. dust).
-    function _trySwapExactIn(uint256 id, address tokenIn, address tokenOut, uint256 amountIn)
-        internal
-        returns (bool swapped, uint256 amountOut)
-    {
-        try pools.quoteSwap(id, tokenIn, tokenOut, amountIn, true) returns (
-            uint256, uint256 quoted
-        ) {
-            if (quoted == 0) return (false, 0);
-        } catch {
-            return (false, 0);
-        }
-        return (true, _swapExactIn(id, tokenIn, tokenOut, amountIn));
     }
 
     /// @dev Unconditional one-step exact-in swap on pool `id` (reverts if it cannot execute).

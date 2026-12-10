@@ -536,7 +536,7 @@ contract MorphoLendingTest is MorphoWorld, PoolsWorld {
         // paying bounty, while principal unstake and raw share claims remain available.
         bUsdg.setLiquidLimit(0);
         vm.prank(keeper);
-        vm.expectRevert(MorphoVaultRepayer.LendingVaultIlliquid.selector);
+        vm.expectRevert(bytes("illiquid"));
         vaultRepayer.repayFor(address(v), alice);
         assertEq(bUsdg.balanceOf(keeper), 0);
 

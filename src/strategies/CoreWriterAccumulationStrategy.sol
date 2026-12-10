@@ -439,10 +439,9 @@ contract CoreWriterAccumulationStrategy is BaseAccumulationStrategy, ERC20 {
         if (l1Block <= uint256(lastCommitL1Block) + inFlightL1Blocks) revert OrderInFlight();
     }
 
-    /// @dev Settlement tokens held for receipt holders. Basket tokens waiting for a retried
-    /// swap (`carried`) belong to the next harvest, not to redemptions.
+    /// @dev Settlement tokens held for receipt holders.
     function _settlementBalance() internal view returns (uint256) {
-        return settlementToken.balanceOf(address(this)) - carried[settlementToken];
+        return settlementToken.balanceOf(address(this));
     }
 
     /// @dev Sends funding to HyperCore from this contract, so the credit lands on this

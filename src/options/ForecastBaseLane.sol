@@ -27,10 +27,24 @@ contract ForecastBaseLane is IForecastExecutionLane, ReentrancyGuard {
     address public immutable usdc;
     address public immutable deployer;
 
+    struct SaleApproval {
+        address kernel;
+        uint256 nonce;
+    }
+
+    /// Forecast keeps one unordered nonce bitmap per account for `revoke` and `withdraw`.
+    /// Withdrawals count up from here and sales from 1, so revoking a sale can never burn a
+    /// nonce a withdrawal will need.
+    uint256 internal constant WITHDRAW_NONCE_BASE = 1 << 255;
+    /// Longest a standing sale approval may run before the curator must renew it.
+    uint256 public constant MAX_SALE_WINDOW = 7 days;
+
     address public strategy;
     uint256 public nextSalt;
     uint256 public nextNonce;
-    mapping(bytes32 digest => bool) public approvedSaleDigests;
+    uint256 public nextWithdrawNonce;
+    /// Live sale approvals by digest; `kernel == 0` means not approved.
+    mapping(bytes32 digest => SaleApproval) public approvedSales;
 
     error ZeroAddress();
     error NotDeployer();
@@ -41,6 +55,8 @@ contract ForecastBaseLane is IForecastExecutionLane, ReentrancyGuard {
     error InvalidAmount();
     error InvalidRecipient();
     error CloseNotSupported();
+    error InvalidDeadline();
+    error UnknownSale();
 
     event StrategyBound(address indexed strategy);
     event CashDeposited(address indexed kernel, uint256 amount);
@@ -96,7 +112,7 @@ contract ForecastBaseLane is IForecastExecutionLane, ReentrancyGuard {
     /// @notice ERC-1271 signature check used exclusively by Forecast's `sell()` for explicitly
     /// approved `SELL_TYPEHASH` digests. Never approves withdrawals, opens, closes, or keys.
     function isValidSignature(bytes32 digest, bytes calldata) external view returns (bytes4) {
-        if (approvedSaleDigests[digest]) return ERC1271_MAGIC;
+        if (approvedSales[digest].kernel != address(0)) return ERC1271_MAGIC;
         return ERC1271_INVALID;
     }
 
@@ -127,6 +143,24 @@ contract ForecastBaseLane is IForecastExecutionLane, ReentrancyGuard {
         }
         IForecastLongVol247.Market memory lm = IForecastLongVol247(m.kernel).market(m.marketId);
         return lm.source != address(0);
+    }
+
+    /// @dev Long Vol kernels cap the lifetime; the Butterfly kernel also sets a minimum lifetime
+    /// and a minimum band. A ticket outside them can never be opened.
+    function validateTicket(MarketRef calldata m, uint32 lifetime, uint64 band)
+        external
+        view
+        returns (bool)
+    {
+        if (lifetime == 0) return false;
+        if (m.kind == KernelKind.SHORT_VOL_BUTTERFLY) {
+            IForecastButterfly.Market memory bm =
+                IForecastButterfly(m.kernel).market(m.marketId);
+            if (lifetime < bm.lmin) return false;
+            if (band < bm.bmin) return false;
+            return lifetime <= bm.lmax;
+        }
+        return lifetime <= IForecastLongVol247(m.kernel).market(m.marketId).lmax;
     }
 
     function depositCash(address kernel, uint256 amount) external nonReentrant onlyStrategy {
@@ -219,24 +253,33 @@ contract ForecastBaseLane is IForecastExecutionLane, ReentrancyGuard {
     ) external nonReentrant onlyStrategy returns (uint256 nonce, bytes32 digest) {
         if (kernel == address(0)) revert ZeroAddress();
         if (buyer == address(0)) revert ZeroAddress();
+        // `sell` does not consume the nonce, so an approval stays fillable until it expires.
+        if (deadline < block.timestamp) revert InvalidDeadline();
+        if (deadline > block.timestamp + MAX_SALE_WINDOW) revert InvalidDeadline();
         nonce = ++nextNonce;
         digest = ForecastMathLib.sellDigest(
             kernel, address(this), marketId, buyer, minPriceWad, nonce, deadline
         );
-        approvedSaleDigests[digest] = true;
+        approvedSales[digest] = SaleApproval({ kernel: kernel, nonce: nonce });
         emit InsideSaleApproved(kernel, marketId, buyer, minPriceWad, nonce, deadline, digest);
     }
 
-    function revokeInsideSale(address kernel, uint256 nonce, bytes32 digest)
+    /// @dev Takes only the digest: the kernel and nonce come from the approval itself, so a
+    /// wrong or hostile nonce can never be burnt.
+    function revokeInsideSale(bytes32 digest)
         external
         nonReentrant
         onlyStrategy
+        returns (uint256 nonce)
     {
-        approvedSaleDigests[digest] = false;
+        SaleApproval memory sale = approvedSales[digest];
+        if (sale.kernel == address(0)) revert UnknownSale();
+        nonce = sale.nonce;
+        delete approvedSales[digest];
         IForecastCommon.Signature memory emptySig =
             IForecastCommon.Signature({ signer: address(this), sig: "" });
-        IForecastCommon(kernel).revoke(address(this), nonce, 0, block.timestamp, emptySig);
-        emit InsideSaleRevoked(kernel, nonce, digest);
+        IForecastCommon(sale.kernel).revoke(address(this), nonce, 0, block.timestamp, emptySig);
+        emit InsideSaleRevoked(sale.kernel, nonce, digest);
     }
 
     /// @notice Withdraws USDC from Forecast `cashOf` strictly back to `strategy`.
@@ -247,7 +290,7 @@ contract ForecastBaseLane is IForecastExecutionLane, ReentrancyGuard {
     {
         if (amount == 0) revert InvalidAmount();
         if (to != strategy) revert InvalidRecipient();
-        uint256 nonce = ++nextNonce;
+        uint256 nonce = WITHDRAW_NONCE_BASE + ++nextWithdrawNonce;
         IForecastCommon.Signature memory emptySig =
             IForecastCommon.Signature({ signer: address(this), sig: "" });
         IForecastCommon(kernel)

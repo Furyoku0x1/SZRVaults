@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
-import { Test } from "forge-std/Test.sol";
+import { ERC20 } from "solady/tokens/ERC20.sol";
 import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
 import { IBorroOptionsDesk } from "../src/interfaces/IBorroOptionsDesk.sol";
@@ -11,8 +11,8 @@ import { BorroOptionsStrategy } from "../src/strategies/BorroOptionsStrategy.sol
 import { IndexYieldVault } from "../src/vault/IndexYieldVault.sol";
 import { IndexYieldVaultFactory } from "../src/vault/IndexYieldVaultFactory.sol";
 import { MockERC20 } from "./mocks/MockERC20.sol";
-import { MockIndexPool, MockIndexPoolFactory } from "./mocks/MockIndexPool.sol";
 import { MockChainlinkAggregator, MockMorphoVault } from "./mocks/MockMorpho.sol";
+import { StrategyWorld } from "./utils/StrategyWorld.sol";
 
 interface IERC1155Receiver {
     function onERC1155Received(address, address, uint256, uint256, bytes calldata)
@@ -168,7 +168,7 @@ contract MockOptionsDesk is IBorroOptionsDesk {
     }
 }
 
-contract BorroOptionsStrategyTest is Test {
+contract BorroOptionsStrategyTest is StrategyWorld {
     MockERC20 internal usdg;
     MockERC20 internal spy;
     MockMorphoVault internal steakUsdg;
@@ -177,8 +177,8 @@ contract BorroOptionsStrategyTest is Test {
     ChainlinkOracle internal oracle;
     MockOptionsDesk internal desk;
 
-    MockIndexPool internal pool;
-    MockIndexPoolFactory internal poolFactory;
+    uint256 internal poolId;
+    ERC20 internal pool;
     IndexYieldVaultFactory internal vaultFactory;
 
     address internal curator = address(0xC0FFEE);
@@ -186,7 +186,8 @@ contract BorroOptionsStrategyTest is Test {
     address internal writer = address(0x5E11);
     address internal keeper = address(0xBEEF);
 
-    function setUp() public {
+    function setUp() public virtual override {
+        super.setUp();
         usdg = new MockERC20("USDG", "USDG", 6);
         spy = new MockERC20("SPY", "SPY", 18);
         steakUsdg = new MockMorphoVault(address(usdg), "Steakhouse USDG", "steakUSDG");
@@ -211,19 +212,16 @@ contract BorroOptionsStrategyTest is Test {
         uint256[] memory bals = new uint256[](2);
         bals[0] = 3_000_000e6;
         bals[1] = 5_000e18;
+        (poolId, pool) = _createCustomPool(toks, wts, bals, 12_000e18, FEE);
 
-        pool = new MockIndexPool(toks, wts, bals, 1_000_000e18, 3e15);
-        usdg.mint(address(pool), bals[0]);
-        spy.mint(address(pool), bals[1]);
-        pool.setRefPrice(address(usdg), 1e18);
-        pool.setRefPrice(address(spy), 600e18);
+        vaultFactory = new IndexYieldVaultFactory(pools);
 
-        poolFactory = new MockIndexPoolFactory();
-        poolFactory.registerPool(address(pool), true);
-        vaultFactory = new IndexYieldVaultFactory(poolFactory);
+        pool.transfer(curator, 1_000e18);
+        pool.transfer(alice, 9_000e18);
+    }
 
-        pool.transfer(curator, 20_000e18);
-        pool.transfer(alice, 100_000e18);
+    function _accrueOptionsYield() internal {
+        _accruePoolFees(poolId, 2, 1_500);
     }
 
     function test_weeklyCallsStrategyFillsAskAndStreamsBspyPayout() public {
@@ -235,8 +233,8 @@ contract BorroOptionsStrategyTest is Test {
         uint64 expiry = uint64(block.timestamp + 7 days);
         uint256 orderId = _postCallAsk(expiry, 630e8, 200e18, 15e6);
 
-        // Harvest 10% index growth (~$5,454 USDG); the curator then buys 200 call units ($3,000)
-        pool.setGrowthIndex(1.1e18);
+        // Harvest real swap fees (~$7,600 USDG); the curator then buys 200 call units ($3,000)
+        _accrueOptionsYield();
         vm.prank(keeper);
         v.harvest("");
         vm.prank(curator);
@@ -275,7 +273,7 @@ contract BorroOptionsStrategyTest is Test {
         uint64 expiry = uint64(block.timestamp + 7 days);
         uint256 orderId = _postPutAsk(expiry, 550e8, 100e18, 10e6);
 
-        pool.setGrowthIndex(1.1e18);
+        _accrueOptionsYield();
         vm.prank(keeper);
         v.harvest("");
 
@@ -309,7 +307,7 @@ contract BorroOptionsStrategyTest is Test {
         (BorroOptionsStrategy strat, IndexYieldVault v) =
             _deployOptionsVault(true, false, 10_200, 11_500, 500);
 
-        pool.setGrowthIndex(1.1e18);
+        _accrueOptionsYield();
         v.harvest("");
 
         uint64 expiry = uint64(block.timestamp + 7 days);
@@ -342,7 +340,7 @@ contract BorroOptionsStrategyTest is Test {
         (BorroOptionsStrategy strat, IndexYieldVault v) =
             _deployOptionsVault(true, false, 10_200, 11_500, 500);
 
-        pool.setGrowthIndex(1.1e18);
+        _accrueOptionsYield();
         v.harvest("");
         uint256 budgetBefore = strat.optionBudgetUsdg();
 

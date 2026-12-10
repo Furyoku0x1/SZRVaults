@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
-import { IIndexPoolFactory } from "../interfaces/IIndexPoolFactory.sol";
-import { IYieldStrategy } from "../interfaces/IYieldStrategy.sol";
+import { IIndexPools } from "../interfaces/IIndexPools.sol";
 import { IndexYieldVault } from "./IndexYieldVault.sol";
 
-/// @notice Permissionless factory for deploying `IndexYieldVault` instances over verified SZR
-/// `IndexPool`s.
+/// @notice Permissionless factory for deploying `IndexYieldVault` instances over pool shares of
+/// one verified SZR `IndexPools` singleton.
 contract IndexYieldVaultFactory {
-    IIndexPoolFactory public immutable indexPoolFactory;
+    IIndexPools public immutable pools;
 
     mapping(address vault => bool) public isVault;
     address[] internal allVaults;
@@ -25,13 +24,15 @@ contract IndexYieldVaultFactory {
         address curator
     );
 
-    constructor(IIndexPoolFactory indexPoolFactory_) {
-        if (address(indexPoolFactory_) == address(0)) revert ZeroAddress();
-        indexPoolFactory = indexPoolFactory_;
+    constructor(IIndexPools pools_) {
+        if (address(pools_) == address(0)) revert ZeroAddress();
+        pools = pools_;
     }
 
     function createVault(IndexYieldVault.Config calldata cfg) external returns (address vault) {
-        if (!indexPoolFactory.isPool(cfg.indexPool)) revert UnknownIndexPool();
+        // Checked on this factory's own singleton, so a fake share pointing at a fake
+        // singleton is refused.
+        if (pools.idOf(cfg.indexPool) == 0) revert UnknownIndexPool();
         vault = address(new IndexYieldVault(cfg));
         isVault[vault] = true;
         allVaults.push(vault);

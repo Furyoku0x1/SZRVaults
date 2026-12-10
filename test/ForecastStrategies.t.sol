@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
-import { Test } from "forge-std/Test.sol";
+import { ERC20 } from "solady/tokens/ERC20.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
 import {
     IForecastButterfly,
@@ -22,7 +22,7 @@ import { ForecastSingleStrategy } from "../src/strategies/ForecastSingleStrategy
 import { IndexYieldVault } from "../src/vault/IndexYieldVault.sol";
 import { IndexYieldVaultFactory } from "../src/vault/IndexYieldVaultFactory.sol";
 import { MockERC20 } from "./mocks/MockERC20.sol";
-import { MockIndexPool, MockIndexPoolFactory } from "./mocks/MockIndexPool.sol";
+import { StrategyWorld } from "./utils/StrategyWorld.sol";
 
 interface IERC1271Mock {
     function isValidSignature(bytes32 digest, bytes calldata sig) external view returns (bytes4);
@@ -532,15 +532,15 @@ contract MockForecastButterflyKernel {
     }
 }
 
-contract ForecastStrategiesTest is Test {
+contract ForecastStrategiesTest is StrategyWorld {
     address internal constant CURATOR = address(0xC001);
     address internal constant KEEPER = address(0xBEEF);
     address internal constant FORECAST_VAULT = address(0xF00D);
 
     MockERC20 internal usdc;
     MockERC20 internal weth;
-    MockIndexPool internal pool;
-    MockIndexPoolFactory internal poolFactory;
+    uint256 internal poolId;
+    ERC20 internal pool;
     IndexYieldVaultFactory internal vaultFactory;
     ChainlinkOracle internal oracle;
 
@@ -548,7 +548,8 @@ contract ForecastStrategiesTest is Test {
     MockForecastLongVolKernel internal kMkt;
     MockForecastButterflyKernel internal kFly;
 
-    function setUp() public {
+    function setUp() public virtual override {
+        super.setUp();
         vm.warp(1_760_000_000);
         usdc = new MockERC20("USD Coin", "USDC", 6);
         weth = new MockERC20("Wrapped Ether", "WETH", 18);
@@ -560,21 +561,14 @@ contract ForecastStrategiesTest is Test {
         weights[0] = 0.5e18;
         weights[1] = 0.5e18;
         uint256[] memory initBals = new uint256[](2);
-        initBals[0] = 1_000_000e6;
-        initBals[1] = 333e18;
-        pool = new MockIndexPool(toks, weights, initBals, 200_000e18, 0.003e18);
-        pool.setRefPrice(address(usdc), 1e18);
-        pool.setRefPrice(address(weth), 3_000e18);
-        poolFactory = new MockIndexPoolFactory();
-        poolFactory.registerPool(address(pool), true);
-        vaultFactory = new IndexYieldVaultFactory(poolFactory);
+        initBals[0] = 3_000_000e6;
+        initBals[1] = 1_000e18;
+        (poolId, pool) = _createCustomPool(toks, weights, initBals, 60_000e18, FEE);
+        vaultFactory = new IndexYieldVaultFactory(pools);
 
         oracle = new ChainlinkOracle(address(this));
         oracle.setFixedFeed(address(usdc), 1e18);
         oracle.setFixedFeed(address(weth), 3_000e18);
-
-        usdc.mint(address(pool), 2_000_000e6);
-        weth.mint(address(pool), 1_000e18);
 
         k247 = new MockForecastLongVolKernel(address(usdc), "Forecast", "5");
         kMkt = new MockForecastLongVolKernel(address(usdc), "Forecast market hours", "1");
@@ -585,6 +579,10 @@ contract ForecastStrategiesTest is Test {
         kMkt.addMarket(address(0x2222), bytes32("NVDA"), 30_000_000_000_000, 21_600, 3);
         kFly.addMarket(address(0x3333), bytes32("BTC"), 20_000_000_000_000, 86_400, 3, 60, 5e14);
         kFly.addMarket(address(0x3333), bytes32("ETH"), 25_000_000_000_000, 86_400, 3, 60, 5e14);
+    }
+
+    function _accrueForecastYield() internal {
+        _accruePoolFees(poolId, 2, 1_500);
     }
 
     function testFuzz_forecastMathLibLongVolExact512Bit(
@@ -627,8 +625,9 @@ contract ForecastStrategiesTest is Test {
         (ForecastBaseLane lane, ForecastSingleStrategy strat, IndexYieldVault vault) =
             _deploySingleStraddle();
 
-        // Harvest index yield -> deposits USDC into Forecast 24/7 cash.
-        pool.setGrowthIndex(1.05e18);
+        // Harvest real swap fees -> deposits USDC into Forecast 24/7 cash.
+        _accrueForecastYield();
+        uint256 usdcFee = _earnedToken(poolId, address(vault), address(usdc));
         vault.harvest("");
         uint256 budget0 = strat.budgetUsdc();
         assertGt(budget0, 1_000e6);
@@ -650,8 +649,9 @@ contract ForecastStrategiesTest is Test {
         k247.mockAddPaidIn(1, 2_000e6);
 
         // Permissionless queue -> collect -> skim (60% to vault, 40% compounded) -> sweep.
+        assertEq(usdc.balanceOf(address(vault)), usdcFee);
         vm.startPrank(KEEPER);
-        uint256 receiptId = strat.queueInside(0);
+        uint256 receiptId = strat.queueInside();
         uint256 collected = strat.collectReceipt(receiptId);
         assertEq(collected, 1_200e6);
 
@@ -663,7 +663,7 @@ contract ForecastStrategiesTest is Test {
         vm.stopPrank();
         assertEq(keeperPaid, 7.2e6);
         assertEq(sent, 712.8e6);
-        assertEq(usdc.balanceOf(address(vault)), sent);
+        assertEq(usdc.balanceOf(address(vault)) - usdcFee, sent);
         assertEq(usdc.balanceOf(KEEPER), keeperPaid);
     }
 
@@ -688,6 +688,7 @@ contract ForecastStrategiesTest is Test {
                 rewardToken: address(usdc),
                 spotSwapPool: address(0),
                 spotSwapAdapter: ISwapAdapter(address(0)),
+                swapRoute: "",
                 lifetime: 3_600,
                 band: 0,
                 tradeFractionBps: 5_000,
@@ -695,7 +696,7 @@ contract ForecastStrategiesTest is Test {
                 maxTradeFeeUsdc: 5_000e6,
                 profitSkimBps: 6_000,
                 minSkimUsdc: 10e6,
-                minSalePriceWad: 0.85e18,
+                minSalePriceWad: 0.9e18,
                 sweepBountyBps: 100,
                 actionCooldown: 60
             })
@@ -723,7 +724,7 @@ contract ForecastStrategiesTest is Test {
         vm.prank(CURATOR);
         strat.setTargetWeights(nextW);
 
-        pool.setGrowthIndex(1.04e18);
+        _accrueForecastYield();
         vault.harvest("");
 
         // Permissionless rolls on both butterfly markets.
@@ -779,6 +780,7 @@ contract ForecastStrategiesTest is Test {
                 rewardToken: address(usdc),
                 spotSwapPool: address(0),
                 spotSwapAdapter: ISwapAdapter(address(0)),
+                swapRoute: "",
                 tradeFractionBps: 5_000,
                 minTradeFeeUsdc: 10e6,
                 maxTradeFeeUsdc: 5_000e6,
@@ -811,7 +813,7 @@ contract ForecastStrategiesTest is Test {
         // Below immutable minSalePriceWad (0.90) reverts.
         vm.prank(CURATOR);
         vm.expectRevert(ForecastMultiDirectionalStrategy.PriceBelowFloor.selector);
-        strat.approveInsideSale(0, FORECAST_VAULT, 0.85e18, block.timestamp + 1 hours);
+        strat.approveInsideSale(0, FORECAST_VAULT, 0.89e18, block.timestamp + 1 hours);
 
         uint256 deadline = block.timestamp + 1 hours;
         vm.prank(CURATOR);
@@ -833,17 +835,19 @@ contract ForecastStrategiesTest is Test {
 
         // Revoking sale prevents reuse.
         vm.prank(CURATOR);
-        strat.revokeInsideSale(0, nonce, digest);
-        assertFalse(lane.approvedSaleDigests(digest));
+        strat.revokeInsideSale(digest);
+        (address saleKernel,) = lane.approvedSales(digest);
+        assertEq(saleKernel, address(0));
 
         // Permissionless skim (100%) + sweep streams to vault.
+        uint256 vaultUsdcBefore = usdc.balanceOf(address(vault));
         vm.startPrank(KEEPER);
         (uint256 toVault,) = strat.skimProfits(address(kFly));
         assertEq(toVault, 475e6);
         (uint256 sent,) = strat.sweepProfits();
         vm.stopPrank();
         assertGt(sent, 470e6);
-        assertEq(usdc.balanceOf(address(vault)), sent);
+        assertEq(usdc.balanceOf(address(vault)) - vaultUsdcBefore, sent);
     }
 
     function _createAndSeedVault(address strat, string memory name, string memory sym)
@@ -890,15 +894,15 @@ contract ForecastStrategiesTest is Test {
     }
 }
 
-contract ForecastMultiStrategiesTest is Test {
+contract ForecastMultiStrategiesTest is StrategyWorld {
     address internal constant CURATOR = address(0xC001);
     address internal constant KEEPER = address(0xBEEF);
     address internal constant FORECAST_VAULT = address(0xF00D);
 
     MockERC20 internal usdc;
     MockERC20 internal weth;
-    MockIndexPool internal pool;
-    MockIndexPoolFactory internal poolFactory;
+    uint256 internal poolId;
+    ERC20 internal pool;
     IndexYieldVaultFactory internal vaultFactory;
     ChainlinkOracle internal oracle;
 
@@ -906,7 +910,8 @@ contract ForecastMultiStrategiesTest is Test {
     MockForecastLongVolKernel internal kMkt;
     MockForecastButterflyKernel internal kFly;
 
-    function setUp() public {
+    function setUp() public virtual override {
+        super.setUp();
         vm.warp(1_760_000_000);
         usdc = new MockERC20("USD Coin", "USDC", 6);
         weth = new MockERC20("Wrapped Ether", "WETH", 18);
@@ -918,21 +923,14 @@ contract ForecastMultiStrategiesTest is Test {
         weights[0] = 0.5e18;
         weights[1] = 0.5e18;
         uint256[] memory initBals = new uint256[](2);
-        initBals[0] = 1_000_000e6;
-        initBals[1] = 333e18;
-        pool = new MockIndexPool(toks, weights, initBals, 200_000e18, 0.003e18);
-        pool.setRefPrice(address(usdc), 1e18);
-        pool.setRefPrice(address(weth), 3_000e18);
-        poolFactory = new MockIndexPoolFactory();
-        poolFactory.registerPool(address(pool), true);
-        vaultFactory = new IndexYieldVaultFactory(poolFactory);
+        initBals[0] = 3_000_000e6;
+        initBals[1] = 1_000e18;
+        (poolId, pool) = _createCustomPool(toks, weights, initBals, 60_000e18, FEE);
+        vaultFactory = new IndexYieldVaultFactory(pools);
 
         oracle = new ChainlinkOracle(address(this));
         oracle.setFixedFeed(address(usdc), 1e18);
         oracle.setFixedFeed(address(weth), 3_000e18);
-
-        usdc.mint(address(pool), 2_000_000e6);
-        weth.mint(address(pool), 1_000e18);
 
         k247 = new MockForecastLongVolKernel(address(usdc), "Forecast", "5");
         kMkt = new MockForecastLongVolKernel(address(usdc), "Forecast market hours", "1");
@@ -945,10 +943,15 @@ contract ForecastMultiStrategiesTest is Test {
         kFly.addMarket(address(0x3333), bytes32("ETH"), 25_000_000_000_000, 86_400, 3, 60, 5e14);
     }
 
+    function _accrueForecastYield() internal {
+        _accruePoolFees(poolId, 2, 1_500);
+    }
+
     function test_forecastMultiStrategyAllThreeKernelsGuardrailsAndReallocation() public {
         (ForecastMultiStrategy strat, IndexYieldVault vault) = _deployMultiStrategy();
 
-        pool.setGrowthIndex(1.06e18);
+        _accrueForecastYield();
+        uint256 usdcFee = _earnedToken(poolId, address(vault), address(usdc));
         vault.harvest("");
         assertGt(strat.kernelBudget(address(k247)), 2_000e6);
 
@@ -992,8 +995,9 @@ contract ForecastMultiStrategiesTest is Test {
         usdc.approve(address(kMkt), 1_000e6);
         kMkt.mockAddPaidIn(1, 1_000e6);
 
+        assertEq(usdc.balanceOf(address(vault)), usdcFee);
         vm.startPrank(KEEPER);
-        uint256 rId = strat.queueInside(1, 0);
+        uint256 rId = strat.queueInside(1);
         strat.collectReceipt(1, rId);
         (uint256 toVault, uint256 comp) = strat.skimProfits(address(kMkt));
         assertEq(toVault, 200e6);
@@ -1001,7 +1005,7 @@ contract ForecastMultiStrategiesTest is Test {
         (uint256 sent,) = strat.sweepProfits();
         vm.stopPrank();
         assertEq(sent, 198e6);
-        assertEq(usdc.balanceOf(address(vault)), 198e6);
+        assertEq(usdc.balanceOf(address(vault)) - usdcFee, 198e6);
     }
 
     function _deployMultiStrategy()
@@ -1038,6 +1042,7 @@ contract ForecastMultiStrategiesTest is Test {
                 rewardToken: address(usdc),
                 spotSwapPool: address(0),
                 spotSwapAdapter: ISwapAdapter(address(0)),
+                swapRoute: "",
                 minLifetime: 60,
                 maxLifetime: 7_200,
                 minBandWad: 1e15,

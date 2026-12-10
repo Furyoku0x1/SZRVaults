@@ -75,6 +75,8 @@ contract PerpRatchetStrategy is BaseAccumulationStrategy, IPerpExecutionCallback
     uint8 public immutable fundingDecimals;
     address public immutable rewardToken;
     address public immutable spotSwapPool;
+    /// `IndexPools` id of `spotSwapPool` (0 when unset).
+    uint256 public immutable spotSwapPoolId;
 
     uint32 public immutable perpAsset;
     bool public immutable isLong;
@@ -115,7 +117,7 @@ contract PerpRatchetStrategy is BaseAccumulationStrategy, IPerpExecutionCallback
     event CuratorSet(address indexed next);
     event ActionCooldownSet(uint64 cooldown);
     event SweepBountyLowered(uint16 bountyBps);
-    event HarvestFundedPerp(uint256 yieldShares, uint256 fundingAmount, uint64 usd6);
+    event HarvestFundedPerp(uint256 fundingAmount, uint64 usd6);
     event PerpActionExecuted(
         ActionKind indexed kind, bytes32 intentId, uint128 cloid, uint64 amountOrSize, uint64 px
     );
@@ -139,6 +141,7 @@ contract PerpRatchetStrategy is BaseAccumulationStrategy, IPerpExecutionCallback
         fundingDecimals = IStrategyToken(cfg.fundingToken).decimals();
         rewardToken = cfg.rewardToken;
         spotSwapPool = cfg.spotSwapPool;
+        spotSwapPoolId = _poolId(cfg.spotSwapPool);
         perpAsset = cfg.perpAsset;
         isLong = cfg.isLong;
         minLeverageBps = cfg.minLeverageBps;
@@ -199,16 +202,14 @@ contract PerpRatchetStrategy is BaseAccumulationStrategy, IPerpExecutionCallback
 
     /// @notice Called by `IndexYieldVault.harvest()`. Converts harvested shares into
     /// `fundingToken`, deposits isolated margin into `lane`, and executes the planned action.
-    function executeHarvest(uint256 yieldShares, bytes calldata)
-        external
-        nonReentrant
-        onlyVault
-        returns (uint256)
-    {
-        if (yieldShares == 0) revert ZeroAmount();
-        (address[] memory tokens, uint256[] memory received) = _exitIndexPool(yieldShares);
+    function executeHarvest(
+        address[] calldata tokensIn,
+        uint256[] calldata amounts,
+        bytes calldata
+    ) external nonReentrant onlyVault returns (uint256) {
+        (address[] memory tokens, uint256[] memory received) = _pullFees(tokensIn, amounts);
         (uint256 fundingAmount, uint256 swappedOut, uint256 swappedUsd) =
-            _swapBasketOnPool(indexPool, tokens, received, fundingToken);
+            _swapBasketOnPool(poolId, tokens, received, fundingToken);
         if (fundingAmount == 0) revert NothingConverted();
         _enforceSwapFloor(swappedUsd, fundingToken, swappedOut);
 
@@ -218,7 +219,7 @@ contract PerpRatchetStrategy is BaseAccumulationStrategy, IPerpExecutionCallback
         lane.depositMargin(fundingToken, fundingAmount, usd6);
         fundingToken.safeApprove(address(lane), 0);
         lastDepositTime = uint64(block.timestamp);
-        emit HarvestFundedPerp(yieldShares, fundingAmount, usd6);
+        emit HarvestFundedPerp(fundingAmount, usd6);
 
         Plan memory plan;
         if (!_coolingDown()) plan = planAction(usd6);
@@ -297,7 +298,7 @@ contract PerpRatchetStrategy is BaseAccumulationStrategy, IPerpExecutionCallback
         uint256 outAmount = available;
         if (rewardToken != fundingToken) {
             uint256 usdVal = oracle.valueUsd(fundingToken, available);
-            outAmount = _swapExactIn(spotSwapPool, fundingToken, rewardToken, available);
+            outAmount = _swapExactIn(spotSwapPoolId, fundingToken, rewardToken, available);
             _enforceOracleFloor(usdVal, rewardToken, outAmount);
         }
         if (outAmount == 0) revert NothingConverted();
@@ -339,9 +340,11 @@ contract PerpRatchetStrategy is BaseAccumulationStrategy, IPerpExecutionCallback
             if (equity < depositedUsd6 + minSkimUsd6) {
                 return _planScaleIn(totalEquity, ntl, newMarginUsd6, effLevBps);
             }
-            return _planProfitRatchet(
+            // A profit too small to skim must not block the scale-in below.
+            Plan memory skimPlan = _planProfitRatchet(
                 equity, ntl, margin.withdrawableUsd6, effLevBps, equity - depositedUsd6
             );
+            if (skimPlan.kind != ActionKind.NONE) return skimPlan;
         }
         return _planScaleIn(totalEquity, ntl, newMarginUsd6, effLevBps);
     }

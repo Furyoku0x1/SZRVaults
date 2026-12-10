@@ -26,6 +26,7 @@ contract RouterSwapAdapter is ISwapAdapter, ReentrancyGuard {
     error AllowlistFrozen();
     error SwapCallFailed();
     error InsufficientOutput(uint256 actual, uint256 minimum);
+    error RouteNotFixed();
 
     event AdminNominated(address indexed next);
     event AdminSet(address indexed next);
@@ -97,6 +98,13 @@ contract RouterSwapAdapter is ISwapAdapter, ReentrancyGuard {
 
         uint256 inAfter = tokenIn.balanceOf(address(this));
         if (inAfter > inBefore) tokenIn.safeTransfer(msg.sender, inAfter - inBefore);
+    }
+
+    /// @inheritdoc ISwapAdapter
+    /// @dev Router calldata embeds the amount and is built per swap, so it can never be a fixed
+    /// route. This keeps the adapter off permissionless harvest paths.
+    function checkRoute(address, address, bytes calldata) external pure {
+        revert RouteNotFixed();
     }
 
     function _callRouter(

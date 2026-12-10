@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
-import { Test } from "forge-std/Test.sol";
+import { ERC20 } from "solady/tokens/ERC20.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
 import {
     IForecastButterfly,
@@ -16,12 +16,12 @@ import { ForecastMultiStrategy } from "../../src/strategies/ForecastMultiStrateg
 import { ForecastSingleStrategy } from "../../src/strategies/ForecastSingleStrategy.sol";
 import { IndexYieldVault } from "../../src/vault/IndexYieldVault.sol";
 import { IndexYieldVaultFactory } from "../../src/vault/IndexYieldVaultFactory.sol";
-import { MockIndexPool, MockIndexPoolFactory } from "../mocks/MockIndexPool.sol";
+import { PoolsWorld } from "../utils/PoolsWorld.sol";
 
 /// @notice Live Base mainnet (`chain ID 8453`) fork rehearsal against Forecast Protocol's
 /// canonical immutable kernels (`https://forecastprotocol.xyz/docs/contracts`), gated on
-/// `BASE_RPC_URL`.
-contract BaseForecastForkTest is Test {
+/// `BASE_RPC_URL`. The `IndexPools` singleton is deployed on the fork, with a live-token pool.
+contract BaseForecastForkTest is PoolsWorld {
     using SafeTransferLib for address;
 
     address internal constant BASE_USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
@@ -31,6 +31,8 @@ contract BaseForecastForkTest is Test {
     address internal constant SHORT_VOL_BUTTERFLY = 0xC2Fe50704d0A2a61f5f4734DeF932ebd5B43f64E;
     address internal constant FORECAST_VAULT = 0x3C7831639c353B1355a53E4A94Ec298D6C17B651;
     address internal constant CURATOR = address(0xC001);
+
+    uint256 internal id;
 
     function test_baseLiveForecastSingleAndMultiFork() public {
         string memory rpc = vm.envOr("BASE_RPC_URL", string(""));
@@ -48,8 +50,9 @@ contract BaseForecastForkTest is Test {
         assertGt(IForecastCommon(LONG_VOL_247).marketCount(), 0);
         assertGt(IForecastCommon(SHORT_VOL_BUTTERFLY).marketCount(), 0);
 
-        // Stand up an IndexPool(USDC, WETH) + ChainlinkOracle on Base fork.
-        (MockIndexPool pool, IndexYieldVaultFactory vf, ChainlinkOracle oracle) =
+        // Stand up the IndexPools singleton, a USDC / WETH pool and a ChainlinkOracle on Base.
+        _useFreshSingleton();
+        (ERC20 pool, IndexYieldVaultFactory vf, ChainlinkOracle oracle) =
             _setupBasePoolAndOracle();
 
         // 1. ForecastSingleStrategy targeting live 24/7 crypto market #1 (Straddle!).
@@ -64,7 +67,7 @@ contract BaseForecastForkTest is Test {
 
     function _testLiveSingleStraddle(
         IndexYieldVaultFactory vf,
-        MockIndexPool pool,
+        ERC20 pool,
         ChainlinkOracle oracle
     ) internal {
         ForecastBaseLane lane1 = new ForecastBaseLane(BASE_USDC);
@@ -84,6 +87,7 @@ contract BaseForecastForkTest is Test {
                 rewardToken: BASE_USDC,
                 spotSwapPool: address(0),
                 spotSwapAdapter: ISwapAdapter(address(0)),
+                swapRoute: "",
                 lifetime: 300,
                 band: 0,
                 tradeFractionBps: 5_000,
@@ -91,7 +95,7 @@ contract BaseForecastForkTest is Test {
                 maxTradeFeeUsdc: 500e6,
                 profitSkimBps: 5_000,
                 minSkimUsdc: 5e6,
-                minSalePriceWad: 0.85e18,
+                minSalePriceWad: 0.9e18,
                 sweepBountyBps: 50,
                 actionCooldown: 10
             })
@@ -100,7 +104,7 @@ contract BaseForecastForkTest is Test {
         IndexYieldVault v1 =
             _seedVault(vf, pool, address(single), "Base Forecast Straddle", "svFC");
 
-        pool.setGrowthIndex(1.05e18);
+        _payVault(address(v1), id, 1.05e18);
         v1.harvest("");
         assertGt(IForecastCommon(LONG_VOL_247).cashOf(address(lane1)), 0);
 
@@ -114,7 +118,7 @@ contract BaseForecastForkTest is Test {
 
     function _testLiveMultiKernel(
         IndexYieldVaultFactory vf,
-        MockIndexPool pool,
+        ERC20 pool,
         ChainlinkOracle oracle,
         uint32 flyLife,
         uint64 flyBand
@@ -144,6 +148,7 @@ contract BaseForecastForkTest is Test {
                 rewardToken: BASE_USDC,
                 spotSwapPool: address(0),
                 spotSwapAdapter: ISwapAdapter(address(0)),
+                swapRoute: "",
                 minLifetime: 30,
                 maxLifetime: 7_200,
                 minBandWad: flyBand,
@@ -152,7 +157,7 @@ contract BaseForecastForkTest is Test {
                 maxTradeFeeUsdc: 500e6,
                 profitSkimBps: 5_000,
                 minSkimUsdc: 5e6,
-                minSalePriceWad: 0.85e18,
+                minSalePriceWad: 0.9e18,
                 sweepBountyBps: 50,
                 actionCooldown: 10
             })
@@ -161,7 +166,7 @@ contract BaseForecastForkTest is Test {
         IndexYieldVault v2 =
             _seedVault(vf, pool, address(multi), "Base Forecast Multi", "svFCM");
 
-        pool.setGrowthIndex(1.1e18);
+        _payVault(address(v2), id, 1.1e18);
         v2.harvest("");
 
         // Curator reallocates live Base USDC from 24/7 kernel -> Butterfly kernel and opens a live
@@ -175,14 +180,32 @@ contract BaseForecastForkTest is Test {
         (, bytes32 digest) =
             multi.approveInsideSale(1, FORECAST_VAULT, 0.92e18, block.timestamp + 1 hours);
         vm.stopPrank();
-
         assertEq(IForecastButterfly(SHORT_VOL_BUTTERFLY).position(flyId).owner, address(lane2));
+        assertTrue(lane2.validateTicket(mkts[1], flyLife, flyBand));
+        _checkLiveNonceScheme(multi, lane2, digest);
+    }
+
+    /// The sale is revoked by digest with its low nonce, and withdrawals (which count from
+    /// 2^255, out of order) keep working on that live kernel before and after the revoke.
+    function _checkLiveNonceScheme(
+        ForecastMultiStrategy multi,
+        ForecastBaseLane lane2,
+        bytes32 digest
+    ) internal {
         assertEq(lane2.isValidSignature(digest, ""), bytes4(0x1626ba7e));
+        vm.startPrank(CURATOR);
+        multi.returnBudget(SHORT_VOL_BUTTERFLY, 10e6, "");
+        multi.revokeInsideSale(digest);
+        multi.returnBudget(SHORT_VOL_BUTTERFLY, 10e6, "");
+        multi.reallocateCash(SHORT_VOL_BUTTERFLY, LONG_VOL_247, 10e6);
+        vm.stopPrank();
+        assertEq(lane2.isValidSignature(digest, ""), bytes4(0xffffffff));
+        assertEq(SafeTransferLib.balanceOf(BASE_USDC, address(multi)), 0);
     }
 
     function _setupBasePoolAndOracle()
         internal
-        returns (MockIndexPool pool, IndexYieldVaultFactory vf, ChainlinkOracle oracle)
+        returns (ERC20 pool, IndexYieldVaultFactory vf, ChainlinkOracle oracle)
     {
         address[] memory toks = new address[](2);
         toks[0] = BASE_USDC;
@@ -190,27 +213,25 @@ contract BaseForecastForkTest is Test {
         uint256[] memory weights = new uint256[](2);
         weights[0] = 0.5e18;
         weights[1] = 0.5e18;
+        // $100k each side at $3,000 / WETH, the oracle's fixed price.
         uint256[] memory initBals = new uint256[](2);
         initBals[0] = 100_000e6;
-        initBals[1] = 33e18;
-        pool = new MockIndexPool(toks, weights, initBals, 100_000e18, 0.003e18);
-        pool.setRefPrice(BASE_USDC, 1e18);
-        pool.setRefPrice(BASE_WETH, 3_000e18);
-        MockIndexPoolFactory pf = new MockIndexPoolFactory();
-        pf.registerPool(address(pool), true);
-        vf = new IndexYieldVaultFactory(pf);
+        initBals[1] = uint256(100_000e18) / 3_000;
+        // More than the pool, so this contract also funds the yield.
+        deal(BASE_USDC, address(this), 200_000e6);
+        deal(BASE_WETH, address(this), 100e18);
+        id = _startPoolOn(pools, toks, weights, initBals, 100_000e18);
+        pool = _share(id);
+        vf = new IndexYieldVaultFactory(pools);
 
         oracle = new ChainlinkOracle(address(this));
         oracle.setFixedFeed(BASE_USDC, 1e18);
         oracle.setFixedFeed(BASE_WETH, 3_000e18);
-
-        deal(BASE_USDC, address(pool), 200_000e6);
-        deal(BASE_WETH, address(pool), 100e18);
     }
 
     function _seedVault(
         IndexYieldVaultFactory vf,
-        MockIndexPool pool,
+        ERC20 pool,
         address strat,
         string memory name,
         string memory sym

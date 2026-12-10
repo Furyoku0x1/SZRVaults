@@ -61,6 +61,7 @@ contract MorphoVaultRepayer is ReentrancyGuard {
     error InsufficientStake();
     error NothingToRepay();
     error LendingVaultIlliquid();
+    error RedeemedNothing();
     error TransferMismatch();
 
     event Configured(
@@ -311,6 +312,8 @@ contract MorphoVaultRepayer is ReentrancyGuard {
             revert LendingVaultIlliquid();
         }
         loanReceived = loanToken.balanceOf(address(this)) - loanBefore;
+        // A chunk worth less than one loan-token unit would burn shares for nothing.
+        if (loanReceived == 0) revert RedeemedNothing();
     }
 
     function _settleShareAccounting(
@@ -321,7 +324,7 @@ contract MorphoVaultRepayer is ReentrancyGuard {
         SharePlan memory plan
     ) internal returns (uint256 keeperPaid, uint256 unusedShares) {
         if (plan.toRedeem < plan.targetRedeem) {
-            uint256 grossUsed = plan.toRedeem.fullMulDivUp(10_000, 10_000 - pos.keeperBountyBps);
+            uint256 grossUsed = plan.toRedeem.fullMulDiv(10_000, 10_000 - pos.keeperBountyBps);
             if (grossUsed > available) grossUsed = available;
             keeperPaid = grossUsed - plan.toRedeem;
             pos.accrued = available - grossUsed;

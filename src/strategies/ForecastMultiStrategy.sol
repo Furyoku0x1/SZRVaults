@@ -29,6 +29,7 @@ contract ForecastMultiStrategy is BaseAccumulationStrategy {
         address rewardToken;
         address spotSwapPool;
         ISwapAdapter spotSwapAdapter;
+        bytes swapRoute;
         uint32 minLifetime;
         uint32 maxLifetime;
         uint64 minBandWad;
@@ -44,6 +45,9 @@ contract ForecastMultiStrategy is BaseAccumulationStrategy {
 
     uint256 public constant MAX_MARKETS = 12;
     uint256 public constant WAD = 1e18;
+    /// Lowest `minSalePriceWad` a deployment may choose: an instant `INSIDE` sale can never
+    /// give up more than the 20% that `MAX_SLIPPAGE_BPS` allows a swap.
+    uint256 public constant MIN_SALE_FLOOR_WAD = 0.9e18;
     uint16 public constant MAX_SWEEP_BOUNTY_BPS = 500;
     uint64 public constant MIN_ACTION_COOLDOWN = 5;
     uint64 public constant MAX_ACTION_COOLDOWN = 7 days;
@@ -53,6 +57,8 @@ contract ForecastMultiStrategy is BaseAccumulationStrategy {
     address public immutable defaultKernel;
     address public immutable rewardToken;
     address public immutable spotSwapPool;
+    /// `IndexPools` id of `spotSwapPool` (0 when unset).
+    uint256 public immutable spotSwapPoolId;
     ISwapAdapter public immutable spotSwapAdapter;
 
     uint32 public immutable minLifetime;
@@ -97,10 +103,7 @@ contract ForecastMultiStrategy is BaseAccumulationStrategy {
     event ActionCooldownSet(uint64 cooldown);
     event SweepBountyLowered(uint16 bountyBps);
     event HarvestFundedForecast(
-        uint256 yieldShares,
-        address indexed kernel,
-        uint256 usdcAdded,
-        uint256 kernelBudgetAfter
+        address indexed kernel, uint256 usdcAdded, uint256 kernelBudgetAfter
     );
     event CashReallocated(address indexed fromKernel, address indexed toKernel, uint256 amount);
     event PositionOpened(
@@ -130,13 +133,14 @@ contract ForecastMultiStrategy is BaseAccumulationStrategy {
         uint256 deadline,
         bytes32 digest
     );
-    event InsideSaleRevoked(uint256 indexed marketIdx, uint256 nonce, bytes32 digest);
+    event InsideSaleRevoked(uint256 nonce, bytes32 digest);
     event ProfitsSkimmed(
         address indexed kernel,
         address indexed caller,
         uint256 toVaultUsdc,
         uint256 compoundedUsdc
     );
+    event BudgetReturned(address indexed kernel, uint256 amount);
     event ProfitsSwept(
         address indexed keeper, uint256 usdcSwept, uint256 rewardSent, uint256 keeperPaid
     );
@@ -154,7 +158,11 @@ contract ForecastMultiStrategy is BaseAccumulationStrategy {
         defaultKernel = cfg.markets[0].kernel;
         rewardToken = cfg.rewardToken;
         spotSwapPool = cfg.spotSwapPool;
+        spotSwapPoolId = _poolId(cfg.spotSwapPool);
         spotSwapAdapter = cfg.spotSwapAdapter;
+        if (cfg.swapRoute.length != 0) {
+            _initSwapRoute(cfg.spotSwapAdapter, usdc, cfg.rewardToken, cfg.swapRoute);
+        }
         minLifetime = cfg.minLifetime;
         maxLifetime = cfg.maxLifetime;
         minBandWad = cfg.minBandWad;
@@ -249,16 +257,14 @@ contract ForecastMultiStrategy is BaseAccumulationStrategy {
 
     /// @notice Called by `IndexYieldVault.harvest()`. Converts harvested shares into USDC and
     /// deposits into `defaultKernel`.
-    function executeHarvest(uint256 yieldShares, bytes calldata)
-        external
-        nonReentrant
-        onlyVault
-        returns (uint256)
-    {
-        if (yieldShares == 0) revert ZeroAmount();
-        (address[] memory tokens, uint256[] memory received) = _exitIndexPool(yieldShares);
+    function executeHarvest(
+        address[] calldata tokensIn,
+        uint256[] calldata amounts,
+        bytes calldata
+    ) external nonReentrant onlyVault returns (uint256) {
+        (address[] memory tokens, uint256[] memory received) = _pullFees(tokensIn, amounts);
         (uint256 usdcAmount, uint256 swappedOut, uint256 swappedUsd) =
-            _swapBasketOnPool(indexPool, tokens, received, usdc);
+            _swapBasketOnPool(poolId, tokens, received, usdc);
         if (usdcAmount == 0) revert NothingConverted();
         _enforceSwapFloor(swappedUsd, usdc, swappedOut);
 
@@ -266,9 +272,7 @@ contract ForecastMultiStrategy is BaseAccumulationStrategy {
         lane.depositCash(defaultKernel, usdcAmount);
         usdc.safeApprove(address(lane), 0);
         kernelBudget[defaultKernel] += usdcAmount;
-        emit HarvestFundedForecast(
-            yieldShares, defaultKernel, usdcAmount, kernelBudget[defaultKernel]
-        );
+        emit HarvestFundedForecast(defaultKernel, usdcAmount, kernelBudget[defaultKernel]);
         return 0;
     }
 
@@ -311,18 +315,13 @@ contract ForecastMultiStrategy is BaseAccumulationStrategy {
         emit PositionClosed(marketIdx, positionId, keep);
     }
 
-    /// @notice Permissionless FIFO submission of settled `INSIDE` into Forecast's fee line.
-    function queueInside(uint256 marketIdx, uint256 face)
-        external
-        nonReentrant
-        returns (uint256 receiptId)
-    {
+    /// @notice Permissionless FIFO submission of all settled `INSIDE` into Forecast's fee line.
+    /// @dev Always the full balance, so a caller cannot split it into dust receipts.
+    function queueInside(uint256 marketIdx) external nonReentrant returns (uint256 receiptId) {
         if (marketIdx >= allowedMarkets.length) revert MarketOutOfBounds();
         IForecastExecutionLane.MarketRef memory m = allowedMarkets[marketIdx];
-        uint256 avail = lane.insideOf(m.kernel, m.marketId);
-        uint256 toQueue = face == 0 ? avail : face;
+        uint256 toQueue = lane.insideOf(m.kernel, m.marketId);
         if (toQueue == 0) revert NothingToQueue();
-        if (toQueue > avail) toQueue = avail;
         receiptId = lane.queueInside(m.kernel, m.marketId, toQueue);
         emit InsideQueued(marketIdx, msg.sender, toQueue, receiptId);
     }
@@ -357,14 +356,27 @@ contract ForecastMultiStrategy is BaseAccumulationStrategy {
         emit InsideSaleApproved(marketIdx, buyer, minPriceWad, nonce, deadline, digest);
     }
 
-    function revokeInsideSale(uint256 marketIdx, uint256 nonce, bytes32 digest)
+    function revokeInsideSale(bytes32 digest) external nonReentrant onlyCurator {
+        uint256 nonce = lane.revokeInsideSale(digest);
+        emit InsideSaleRevoked(nonce, digest);
+    }
+
+    /// @notice Curator exit for budget that cannot or should not be traded. It goes straight to
+    /// `vault` as rewards, with no sweep bounty: it is untraded yield, not profit.
+    /// @param swapData As in `sweepProfits`: empty unless no route is fixed.
+    function returnBudget(address kernelAddr, uint256 amount, bytes calldata swapData)
         external
         nonReentrant
         onlyCurator
     {
-        if (marketIdx >= allowedMarkets.length) revert MarketOutOfBounds();
-        lane.revokeInsideSale(allowedMarkets[marketIdx].kernel, nonce, digest);
-        emit InsideSaleRevoked(marketIdx, nonce, digest);
+        _checkSwapData(swapData, curator);
+        if (!isAllowedKernel[kernelAddr]) revert KernelNotAllowed();
+        if (amount == 0) revert ZeroAmount();
+        if (amount > kernelBudget[kernelAddr]) revert InsufficientBudget();
+        kernelBudget[kernelAddr] -= amount;
+        lane.withdrawCash(kernelAddr, amount, address(this));
+        _sweepToVault(amount, swapData, 0);
+        emit BudgetReturned(kernelAddr, amount);
     }
 
     /// @notice Permissionless profit skim on any allowlisted kernel. Realized payout USDC above
@@ -408,11 +420,15 @@ contract ForecastMultiStrategy is BaseAccumulationStrategy {
         return sweepProfits(0, "");
     }
 
+    /// @param swapData Empty for the fixed `swapRoute`. Non-empty only from the curator and only
+    /// when no route is fixed (a per-swap aggregator adapter): a caller-chosen route can keep
+    /// the whole oracle slippage allowance.
     function sweepProfits(uint256 maxAmount, bytes memory swapData)
         public
         nonReentrant
         returns (uint256 rewardSent, uint256 keeperPaid)
     {
+        _checkSwapData(swapData, curator);
         uint256 available = usdc.balanceOf(address(this));
         if (maxAmount != 0) {
             if (maxAmount < available) {
@@ -421,17 +437,23 @@ contract ForecastMultiStrategy is BaseAccumulationStrategy {
             }
         }
         if (available == 0) revert NothingToSweep();
+        return _sweepToVault(available, swapData, sweepBountyBps);
+    }
 
-        uint256 outAmount = _convertProfit(available, swapData);
+    function _sweepToVault(uint256 amount, bytes memory swapData, uint256 bountyBps)
+        internal
+        returns (uint256 rewardSent, uint256 keeperPaid)
+    {
+        uint256 outAmount = _convertProfit(amount, swapData);
         if (outAmount == 0) revert NothingConverted();
 
-        keeperPaid = outAmount * sweepBountyBps / 10_000;
+        keeperPaid = outAmount * bountyBps / 10_000;
         if (keeperPaid != 0) rewardToken.safeTransfer(msg.sender, keeperPaid);
 
         rewardSent = outAmount - keeperPaid;
         rewardToken.safeTransfer(vault, rewardSent);
         IIndexYieldVault(vault).syncRewards();
-        emit ProfitsSwept(msg.sender, available, rewardSent, keeperPaid);
+        emit ProfitsSwept(msg.sender, amount, rewardSent, keeperPaid);
     }
 
     function _checkFeeBounds(address kernelAddr, uint96 feeUsdc) internal view {
@@ -455,11 +477,12 @@ contract ForecastMultiStrategy is BaseAccumulationStrategy {
         if (rewardToken == usdc) return available;
         uint256 usdVal = oracle.valueUsd(usdc, available);
         if (address(spotSwapAdapter) != address(0)) {
+            if (swapData.length == 0) swapData = swapRoute;
             uint256 minOut = _minOutputFromUsd(usdVal, rewardToken);
             return
                 _swapViaAdapter(spotSwapAdapter, usdc, rewardToken, available, minOut, swapData);
         }
-        outAmount = _swapExactIn(spotSwapPool, usdc, rewardToken, available);
+        outAmount = _swapExactIn(spotSwapPoolId, usdc, rewardToken, available);
         _enforceOracleFloor(usdVal, rewardToken, outAmount);
     }
 
@@ -483,7 +506,7 @@ contract ForecastMultiStrategy is BaseAccumulationStrategy {
         if (cfg.profitSkimBps == 0) revert InvalidParams();
         if (cfg.profitSkimBps > 10_000) revert InvalidParams();
         if (cfg.minSkimUsdc == 0) revert InvalidParams();
-        if (cfg.minSalePriceWad == 0) revert InvalidParams();
+        if (cfg.minSalePriceWad < MIN_SALE_FLOOR_WAD) revert InvalidParams();
         if (cfg.minSalePriceWad > WAD) revert InvalidParams();
         if (cfg.sweepBountyBps > MAX_SWEEP_BOUNTY_BPS) revert InvalidParams();
         if (cfg.actionCooldown < MIN_ACTION_COOLDOWN) revert InvalidParams();

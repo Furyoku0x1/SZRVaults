@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
-import { Test } from "forge-std/Test.sol";
+import { ERC20 } from "solady/tokens/ERC20.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
 import {
     IPerpExecutionCallback,
@@ -18,7 +18,7 @@ import {
 import { IndexYieldVault } from "../src/vault/IndexYieldVault.sol";
 import { IndexYieldVaultFactory } from "../src/vault/IndexYieldVaultFactory.sol";
 import { MockERC20 } from "./mocks/MockERC20.sol";
-import { MockIndexPool, MockIndexPoolFactory } from "./mocks/MockIndexPool.sol";
+import { StrategyWorld } from "./utils/StrategyWorld.sol";
 
 /// @notice Stateful chain-agnostic mock `IPerpExecutionLane` supporting multiple assets and both
 /// Long & Short positions with zero HyperCore precompiles.
@@ -138,7 +138,7 @@ contract MockMultiAssetLane is IPerpExecutionLane {
     function moveSpot(uint64, bool) external { }
 }
 
-contract MultiAssetPerpStrategiesTest is Test {
+contract MultiAssetPerpStrategiesTest is StrategyWorld {
     uint32 internal constant BTC = 0;
     uint32 internal constant ETH = 1;
     uint32 internal constant HYPE = 2;
@@ -147,15 +147,16 @@ contract MultiAssetPerpStrategiesTest is Test {
     MockERC20 internal usdc;
     MockERC20 internal weth;
     ChainlinkOracle internal oracle;
-    MockIndexPool internal pool;
-    MockIndexPoolFactory internal poolFactory;
+    uint256 internal poolId;
+    ERC20 internal pool;
     IndexYieldVaultFactory internal vaultFactory;
 
     address internal curator = address(0xC0FFEE);
     address internal alice = address(0xA11CE);
     address internal keeper = address(0xBEEF);
 
-    function setUp() public {
+    function setUp() public virtual override {
+        super.setUp();
         usdc = new MockERC20("USDC", "USDC", 6);
         weth = new MockERC20("WETH", "WETH", 18);
 
@@ -174,16 +175,13 @@ contract MultiAssetPerpStrategiesTest is Test {
         uint256[] memory bals = new uint256[](2);
         bals[0] = 3_000_000e6;
         bals[1] = 1_000e18;
+        (poolId, pool) = _createCustomPool(toks, wts, bals, 5_000e18, FEE);
 
-        pool = new MockIndexPool(toks, wts, bals, 1_000_000e18, 3e15);
-        usdc.mint(address(pool), bals[0]);
-        weth.mint(address(pool), bals[1]);
-        pool.setRefPrice(address(usdc), 1e18);
-        pool.setRefPrice(address(weth), 3_000e18);
+        vaultFactory = new IndexYieldVaultFactory(pools);
+    }
 
-        poolFactory = new MockIndexPoolFactory();
-        poolFactory.registerPool(address(pool), true);
-        vaultFactory = new IndexYieldVaultFactory(poolFactory);
+    function _accrueMultiYield() internal {
+        _accruePoolFees(poolId, 2, 1_500);
     }
 
     function test_directionalMultiAssetLongBasketRebalanceWeightsAndProfitSweep() public {
@@ -191,8 +189,9 @@ contract MultiAssetPerpStrategiesTest is Test {
         MultiAssetDirectionalPerpStrategy strat = _deployDirectional(lane, true);
         IndexYieldVault v = _seedVault(address(strat));
 
-        // Harvest index yield -> deposits ~$909 margin into isolated multi-asset lane
-        pool.setGrowthIndex(1.1e18);
+        // Harvest real swap fees -> deposits ~$915 margin into isolated multi-asset lane
+        _accrueMultiYield();
+        uint256 usdcFee = _earnedToken(poolId, address(v), address(usdc));
         v.harvest("");
         assertGt(strat.depositedUsd6(), 500e6);
 
@@ -246,12 +245,13 @@ contract MultiAssetPerpStrategiesTest is Test {
         );
         assertGt(lane.lastWithdrawnUsd6(), 0);
 
+        assertEq(v.rewardOwed(), usdcFee);
         usdc.mint(address(lane), 300e6);
         vm.prank(keeper);
         (uint256 sent, uint256 paid) = strat.sweepProfits();
         assertGt(sent, 290e6);
         assertGt(paid, 0);
-        assertEq(v.rewardOwed(), sent);
+        assertEq(v.rewardOwed() - usdcFee, sent);
     }
 
     function test_directionalMultiAssetShortOnlyBlocksLongAndOverheatedShortBasis() public {
@@ -259,7 +259,7 @@ contract MultiAssetPerpStrategiesTest is Test {
         MultiAssetDirectionalPerpStrategy strat = _deployDirectional(lane, false);
         IndexYieldVault v = _seedVault(address(strat));
 
-        pool.setGrowthIndex(1.1e18);
+        _accrueMultiYield();
         v.harvest("");
 
         // Overheated short basis (mark $95k vs oracle $100k => -5%) blocks opening Short BTC
@@ -284,7 +284,8 @@ contract MultiAssetPerpStrategiesTest is Test {
         MultiAssetLongShortPerpStrategy strat = _deployLongShort(lane);
         IndexYieldVault v = _seedVault(address(strat));
 
-        pool.setGrowthIndex(1.1e18);
+        _accrueMultiYield();
+        uint256 usdcFee = _earnedToken(poolId, address(v), address(usdc));
         v.harvest("");
         lane.setMargin(1_000e6, 0, 1_000e6);
 
@@ -329,7 +330,7 @@ contract MultiAssetPerpStrategiesTest is Test {
         // 3. Drawdown pushes gross lev to 7.0x (> 6.0x emergency): keeper force-trims SHORT ETH!
         lane.setMargin(500e6, 3_500e6, 0);
         vm.prank(keeper);
-        strat.emergencyDeleverage(ETH);
+        strat.emergencyDeleverage();
         assertTrue(lane.orderAt(2).isBuy); // Short closes by buying
         assertTrue(lane.orderAt(2).reduceOnly);
 
@@ -340,11 +341,12 @@ contract MultiAssetPerpStrategiesTest is Test {
         uint64 skimmed = strat.skimProfits();
         assertGt(skimmed, 500e6);
 
+        assertEq(v.rewardOwed(), usdcFee);
         usdc.mint(address(lane), uint256(skimmed));
         vm.prank(keeper);
         (uint256 sent,) = strat.sweepProfits();
         assertGt(sent, 0);
-        assertEq(v.rewardOwed(), sent);
+        assertEq(v.rewardOwed() - usdcFee, sent);
     }
 
     function _newMultiLane() internal returns (MockMultiAssetLane lane) {
@@ -378,6 +380,7 @@ contract MultiAssetPerpStrategiesTest is Test {
                 rewardToken: address(usdc),
                 spotSwapPool: address(0),
                 spotSwapAdapter: ISwapAdapter(address(0)),
+                swapRoute: "",
                 isLong: isLong,
                 assets: list,
                 targetWeightsBps: w,
@@ -417,8 +420,10 @@ contract MultiAssetPerpStrategiesTest is Test {
                 rewardToken: address(usdc),
                 spotSwapPool: address(0),
                 spotSwapAdapter: ISwapAdapter(address(0)),
+                swapRoute: "",
                 assets: list,
                 maxGrossLeverageBps: 40_000,
+                skimMaxLeverageBps: 30_000,
                 emergencyLeverageBps: 60_000,
                 maxAssetNotionalBps: 5_000,
                 profitSkimBps: 5_000,

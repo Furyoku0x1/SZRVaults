@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
-import { Test } from "forge-std/Test.sol";
+import { ERC20 } from "solady/tokens/ERC20.sol";
 import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
 import { ChainlinkOracle } from "../src/oracles/ChainlinkOracle.sol";
@@ -23,8 +23,8 @@ import { IndexYieldVault } from "../src/vault/IndexYieldVault.sol";
 import { IndexYieldVaultFactory } from "../src/vault/IndexYieldVaultFactory.sol";
 import { IndexPoolZap, IZapVaultFactory } from "../src/zap/IndexPoolZap.sol";
 import { MockERC20 } from "./mocks/MockERC20.sol";
-import { MockIndexPool, MockIndexPoolFactory } from "./mocks/MockIndexPool.sol";
 import { MockMorphoVault } from "./mocks/MockMorpho.sol";
+import { StrategyWorld } from "./utils/StrategyWorld.sol";
 
 interface IV3Callback {
     function uniswapV3SwapCallback(
@@ -192,7 +192,7 @@ contract MockAggregatorRouter {
     }
 }
 
-contract SwapAdaptersTest is Test {
+contract SwapAdaptersTest is StrategyWorld {
     MockERC20 internal usdc;
     MockERC20 internal usdg;
     MockERC20 internal weth;
@@ -210,8 +210,8 @@ contract SwapAdaptersTest is Test {
     RouterSwapAdapter internal routerAdapter;
 
     ChainlinkOracle internal oracle;
-    MockIndexPool internal pool;
-    MockIndexPoolFactory internal poolFactory;
+    uint256 internal poolId;
+    ERC20 internal pool;
     IndexYieldVaultFactory internal vaultFactory;
     MockMorphoVault internal lbCore;
     IndexPoolZap internal zap;
@@ -219,7 +219,8 @@ contract SwapAdaptersTest is Test {
     address internal curator = address(0xC0FFEE);
     address internal alice = address(0xA11CE);
 
-    function setUp() public {
+    function setUp() public virtual override {
+        super.setUp();
         usdc = new MockERC20("USDC", "USDC", 6);
         usdg = new MockERC20("USDG", "USDG", 6);
         weth = new MockERC20("WETH", "WETH", 18);
@@ -278,20 +279,15 @@ contract SwapAdaptersTest is Test {
         uint256[] memory bals = new uint256[](2);
         bals[0] = 5_000e18; // $3M SPY
         bals[1] = 1_000e18; // $3M WETH
+        (poolId, pool) = _createCustomPool(toks, wts, bals, 5_000e18, FEE);
 
-        pool = new MockIndexPool(toks, wts, bals, 1_000_000e18, 3e15);
-        spy.mint(address(pool), bals[0]);
-        weth.mint(address(pool), bals[1]);
-        pool.setRefPrice(address(spy), 600e18);
-        pool.setRefPrice(address(weth), 3_000e18);
-
-        poolFactory = new MockIndexPoolFactory();
-        poolFactory.registerPool(address(pool), true);
-        vaultFactory = new IndexYieldVaultFactory(poolFactory);
+        vaultFactory = new IndexYieldVaultFactory(pools);
         lbCore = new MockMorphoVault(address(usdg), "Longbow Core USDG", "lbcoreUSDG");
-        zap = new IndexPoolZap(
-            poolFactory, IZapVaultFactory(address(vaultFactory)), address(weth)
-        );
+        zap = new IndexPoolZap(pools, IZapVaultFactory(address(vaultFactory)), address(weth));
+    }
+
+    function _accruePoolYield() internal {
+        _accruePoolFees(poolId, 1, 1_500);
     }
 
     function test_uniswapV3SingleAndMultiHopAndCallbackGuard() public {
@@ -375,38 +371,51 @@ contract SwapAdaptersTest is Test {
     function test_strategiesHarvestThroughUniswapV3AndV4Hookless() public {
         // Pool is SPY/WETH (NO USDG in pool!), lending vault is Longbow Core USDG -> uses
         // hookless Uniswap V4 to hop WETH -> USDG under ChainlinkOracle floor + ERC-8021!
-        MorphoVaultLendingStrategy lendStrat = new MorphoVaultLendingStrategy(
-            address(pool), oracle, 100, lbCore, address(weth), address(0), v4Adapter, "SAZARE"
-        );
-        IndexYieldVault v = _createAndSeedVault(address(lendStrat));
-
         uint24[] memory fees = new uint24[](1);
         fees[0] = 500;
         int24[] memory ticks = new int24[](1);
         ticks[0] = 10;
         address[] memory empty = new address[](0);
         bytes memory v4Data = abi.encode(fees, ticks, empty);
+        MorphoVaultLendingStrategy lendStrat = new MorphoVaultLendingStrategy(
+            address(pool),
+            oracle,
+            100,
+            lbCore,
+            address(weth),
+            address(0),
+            v4Adapter,
+            v4Data,
+            "SAZARE"
+        );
+        IndexYieldVault v = _createAndSeedVault(address(lendStrat));
 
-        pool.setGrowthIndex(1.1e18);
+        _accruePoolYield();
         // Oracle blocks skewed V4 pool (> 1% slippage)
         v4Manager.setSkewBps(500);
         vm.expectRevert();
-        v.harvest(abi.encode(uint256(0), v4Data));
+        v.harvest(abi.encode(uint256(0)));
 
         // Fair V4 pool succeeds, mints lbcoreUSDG shares, and carries ERC-8021 suffix!
         v4Manager.setSkewBps(0);
-        (, uint256 minted,) = v.harvest(abi.encode(uint256(1), v4Data));
+        (uint256 minted,) = v.harvest(abi.encode(uint256(1)));
         assertGt(minted, 0);
         assertEq(weth.allowance(address(lendStrat), address(v4Adapter)), 0);
 
         // Also verify IndexPoolAccumulationStrategy harvesting through Uniswap V3 (WETH -> USDG)
         IndexPoolAccumulationStrategy spotStrat = new IndexPoolAccumulationStrategy(
-            address(pool), oracle, 100, address(usdg), address(weth), address(0), v3Adapter
+            address(pool),
+            oracle,
+            100,
+            address(usdg),
+            address(weth),
+            address(0),
+            v3Adapter,
+            abi.encode(fees, empty)
         );
         IndexYieldVault v2 = _createAndSeedVault(address(spotStrat));
-        pool.setGrowthIndex(1.21e18);
-        bytes memory v3Data = abi.encode(fees, empty);
-        (, uint256 usdgOut,) = v2.harvest(abi.encode(uint256(1), v3Data));
+        _accruePoolYield();
+        (uint256 usdgOut,) = v2.harvest(abi.encode(uint256(1)));
         assertGt(usdgOut, 500e6);
     }
 
@@ -418,7 +427,8 @@ contract SwapAdaptersTest is Test {
             address(weth),
             address(0),
             address(0),
-            UniswapV3SwapAdapter(address(0))
+            UniswapV3SwapAdapter(address(0)),
+            ""
         );
         IndexYieldVault v = _createAndSeedVault(address(directStrat));
 

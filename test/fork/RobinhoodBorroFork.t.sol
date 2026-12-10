@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
-import { Test } from "forge-std/Test.sol";
+import { ERC20 } from "solady/tokens/ERC20.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
 import { IBorroOptionsDesk } from "../../src/interfaces/IBorroOptionsDesk.sol";
 import { IMorpho, IMorphoVault } from "../../src/interfaces/IMorpho.sol";
@@ -17,7 +17,7 @@ import {
 } from "../../src/strategies/MorphoVaultLendingStrategy.sol";
 import { IndexYieldVault } from "../../src/vault/IndexYieldVault.sol";
 import { IndexYieldVaultFactory } from "../../src/vault/IndexYieldVaultFactory.sol";
-import { MockIndexPool, MockIndexPoolFactory } from "../mocks/MockIndexPool.sol";
+import { PoolsWorld } from "../utils/PoolsWorld.sol";
 
 interface ILiveOptionsDeskWriter {
     function postAskWithStock(
@@ -30,8 +30,9 @@ interface ILiveOptionsDeskWriter {
 }
 
 /// @notice Live fork rehearsal on Robinhood Chain (`chain ID 4663`) against Borro Markets
-/// (`https://borro.markets/`) and Morpho Blue, gated on `ROBINHOOD_RPC_URL`.
-contract RobinhoodBorroForkTest is Test {
+/// (`https://borro.markets/`) and Morpho Blue, gated on `ROBINHOOD_RPC_URL`. The `IndexPools`
+/// singleton is deployed on the fork, with a live-token pool.
+contract RobinhoodBorroForkTest is PoolsWorld {
     using SafeTransferLib for address;
 
     address internal constant MORPHO = 0x9D53d5E3bd5E8d4Cbfa6DB1ca238AEA02E651010;
@@ -47,6 +48,8 @@ contract RobinhoodBorroForkTest is Test {
         0xac6E0472981877dcebb1527E417b5CB6133721b3;
     address internal constant ADAPTIVE_IRM = 0x2BD3d5965B26B51814AC95127B2b80dD6CcC0fa1;
     address internal constant OPTIONS_DESK = 0x198f8c5b5452eEa09A7b65bc0005B097546099fe;
+
+    uint256 internal id;
 
     function test_robinhoodBorroLendingAndSelfRepayFork() public {
         string memory rpc = vm.envOr("ROBINHOOD_RPC_URL", string(""));
@@ -64,8 +67,9 @@ contract RobinhoodBorroForkTest is Test {
         uint256 spyPx = oracle.priceUsd(SPY);
         assertGt(spyPx, 100e18);
 
-        // 2. Stand up an IndexPool(USDG, SPY) + MorphoVaultLendingStrategy targeting live bUSDG
-        (MockIndexPool pool, IndexYieldVaultFactory vaultFactory, IndexYieldVault vault) =
+        // 2. Stand up a USDG / SPY pool on a fresh IndexPools singleton +
+        // MorphoVaultLendingStrategy targeting live bUSDG
+        (ERC20 pool, IndexYieldVaultFactory vaultFactory, IndexYieldVault vault) =
             _setupBorroVault(oracle, spyPx);
 
         // 3. Open a live Borro bSPY / USDG loan on Morpho Blue for Alice
@@ -86,15 +90,15 @@ contract RobinhoodBorroForkTest is Test {
         vm.stopPrank();
 
         // 5. Harvest index yield -> lends into LIVE Borro bUSDG -> repays LIVE Morpho loan!
-        pool.setGrowthIndex(1.1e18);
-        (, uint256 bUsdgMinted,) = vault.harvest("");
+        _payVault(address(vault), id, 1.1e18);
+        (uint256 bUsdgMinted,) = vault.harvest("");
         assertGt(bUsdgMinted, 0);
 
         vm.warp(block.timestamp + 1 days);
         (uint256 repaid,,) = repayer.repayFor(address(vault), alice);
 
-        bytes32 id = keccak256(abi.encode(mp));
-        (, uint128 remBorrow,) = IMorpho(MORPHO).position(id, alice);
+        bytes32 marketId = keccak256(abi.encode(mp));
+        (, uint128 remBorrow,) = IMorpho(MORPHO).position(marketId, alice);
         assertEq(remBorrow, 0);
         assertGe(repaid, 50e6);
         assertGt(BORRO_BUSDG.balanceOf(alice), 0);
@@ -102,7 +106,7 @@ contract RobinhoodBorroForkTest is Test {
 
     function _setupBorroVault(ChainlinkOracle oracle, uint256 spyPx)
         internal
-        returns (MockIndexPool pool, IndexYieldVaultFactory vaultFactory, IndexYieldVault vault)
+        returns (ERC20 pool, IndexYieldVaultFactory vaultFactory, IndexYieldVault vault)
     {
         address[] memory toks = new address[](2);
         toks[0] = USDG;
@@ -114,15 +118,13 @@ contract RobinhoodBorroForkTest is Test {
         bals[0] = 100 * spyPx / 1e12;
         bals[1] = 100e18;
 
-        pool = new MockIndexPool(toks, wts, bals, 1_000_000e18, 3e15);
-        deal(USDG, address(pool), bals[0]);
-        deal(SPY, address(pool), bals[1]);
-        pool.setRefPrice(USDG, 1e18);
-        pool.setRefPrice(SPY, spyPx);
-
-        MockIndexPoolFactory poolFactory = new MockIndexPoolFactory();
-        poolFactory.registerPool(address(pool), true);
-        vaultFactory = new IndexYieldVaultFactory(poolFactory);
+        _useFreshSingleton();
+        // Twice the pool, so this contract also funds the yield.
+        deal(USDG, address(this), 2 * bals[0]);
+        deal(SPY, address(this), 2 * bals[1]);
+        id = _startPoolOn(pools, toks, wts, bals, 1_000_000e18);
+        pool = _share(id);
+        vaultFactory = new IndexYieldVaultFactory(pools);
 
         MorphoVaultLendingStrategy strat = new MorphoVaultLendingStrategy(
             address(pool),
@@ -132,6 +134,7 @@ contract RobinhoodBorroForkTest is Test {
             address(0),
             address(0),
             ISwapAdapter(address(0)),
+            "",
             ""
         );
         IndexYieldVault.Config memory cfg = IndexYieldVault.Config({
@@ -187,7 +190,7 @@ contract RobinhoodBorroForkTest is Test {
         oracle.setFeed(SPY, SPY_FEED, 7 days);
         uint256 spyPx = oracle.priceUsd(SPY);
 
-        (MockIndexPool pool, IndexYieldVaultFactory vf) = _deployLivePoolAndFactory(spyPx);
+        (ERC20 pool, IndexYieldVaultFactory vf) = _deployLivePoolAndFactory(spyPx);
         (BorroOptionsStrategy strat, IndexYieldVault vault) =
             _deployLiveOptionsVault(pool, vf, oracle);
 
@@ -205,7 +208,7 @@ contract RobinhoodBorroForkTest is Test {
         vm.stopPrank();
 
         // Harvest index yield, then the curator (this contract) buys the LIVE Borro SPY Call
-        pool.setGrowthIndex(1.1e18);
+        _payVault(address(vault), id, 1.1e18);
         vault.harvest("");
         strat.buyAsk(orderId, 1e18);
 
@@ -227,7 +230,7 @@ contract RobinhoodBorroForkTest is Test {
         oracle.setFeed(SPY, SPY_FEED, 7 days);
         uint256 spyPx = oracle.priceUsd(SPY);
 
-        (MockIndexPool pool, IndexYieldVaultFactory vf) = _deployLivePoolAndFactory(spyPx);
+        (ERC20 pool, IndexYieldVaultFactory vf) = _deployLivePoolAndFactory(spyPx);
         // Harvest into LIVE Longbow Core USDG (lbcoreUSDG) with ERC-8021 builder code "SAZARE"
         MorphoVaultLendingStrategy strat = new MorphoVaultLendingStrategy(
             address(pool),
@@ -237,6 +240,7 @@ contract RobinhoodBorroForkTest is Test {
             address(0),
             address(0),
             ISwapAdapter(address(0)),
+            "",
             "SAZARE"
         );
         IndexYieldVault vault =
@@ -257,8 +261,8 @@ contract RobinhoodBorroForkTest is Test {
         repayer.stake(address(vault), vShares);
         vm.stopPrank();
 
-        pool.setGrowthIndex(1.1e18);
-        (, uint256 lbCoreShares,) = vault.harvest("");
+        _payVault(address(vault), id, 1.1e18);
+        (uint256 lbCoreShares,) = vault.harvest("");
         assertGt(lbCoreShares, 0);
 
         vm.warp(block.timestamp + 1 days);
@@ -270,7 +274,7 @@ contract RobinhoodBorroForkTest is Test {
     }
 
     function _deploySeededVault(
-        MockIndexPool pool,
+        ERC20 pool,
         IndexYieldVaultFactory vf,
         address strat,
         string memory label
@@ -294,7 +298,7 @@ contract RobinhoodBorroForkTest is Test {
 
     function _deployLivePoolAndFactory(uint256 spyPx)
         internal
-        returns (MockIndexPool pool, IndexYieldVaultFactory vf)
+        returns (ERC20 pool, IndexYieldVaultFactory vf)
     {
         address[] memory toks = new address[](2);
         toks[0] = USDG;
@@ -305,18 +309,17 @@ contract RobinhoodBorroForkTest is Test {
         uint256[] memory bals = new uint256[](2);
         bals[0] = 100 * spyPx / 1e12;
         bals[1] = 100e18;
-        pool = new MockIndexPool(toks, wts, bals, 1_000_000e18, 3e15);
-        deal(USDG, address(pool), bals[0]);
-        deal(SPY, address(pool), bals[1]);
-        pool.setRefPrice(USDG, 1e18);
-        pool.setRefPrice(SPY, spyPx);
-        MockIndexPoolFactory pf = new MockIndexPoolFactory();
-        pf.registerPool(address(pool), true);
-        vf = new IndexYieldVaultFactory(pf);
+        _useFreshSingleton();
+        // Twice the pool, so this contract also funds the yield.
+        deal(USDG, address(this), 2 * bals[0]);
+        deal(SPY, address(this), 2 * bals[1]);
+        id = _startPoolOn(pools, toks, wts, bals, 1_000_000e18);
+        pool = _share(id);
+        vf = new IndexYieldVaultFactory(pools);
     }
 
     function _deployLiveOptionsVault(
-        MockIndexPool pool,
+        ERC20 pool,
         IndexYieldVaultFactory vf,
         ChainlinkOracle oracle
     ) internal returns (BorroOptionsStrategy strat, IndexYieldVault vault) {

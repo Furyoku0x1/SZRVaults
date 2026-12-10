@@ -33,8 +33,11 @@ contract MultiAssetLongShortPerpStrategy is BaseAccumulationStrategy, IPerpExecu
         address rewardToken;
         address spotSwapPool;
         ISwapAdapter spotSwapAdapter;
+        bytes swapRoute;
         uint32[] assets;
         uint32 maxGrossLeverageBps;
+        /// Permissionless `skimProfits` never leaves gross leverage above this.
+        uint32 skimMaxLeverageBps;
         uint32 emergencyLeverageBps;
         uint16 maxAssetNotionalBps;
         uint16 profitSkimBps;
@@ -60,9 +63,12 @@ contract MultiAssetLongShortPerpStrategy is BaseAccumulationStrategy, IPerpExecu
     uint8 public immutable fundingDecimals;
     address public immutable rewardToken;
     address public immutable spotSwapPool;
+    /// `IndexPools` id of `spotSwapPool` (0 when unset).
+    uint256 public immutable spotSwapPoolId;
     ISwapAdapter public immutable spotSwapAdapter;
 
     uint32 public immutable maxGrossLeverageBps;
+    uint32 public immutable skimMaxLeverageBps;
     uint32 public immutable emergencyLeverageBps;
     uint16 public immutable maxAssetNotionalBps;
     uint16 public immutable profitSkimBps;
@@ -80,6 +86,8 @@ contract MultiAssetLongShortPerpStrategy is BaseAccumulationStrategy, IPerpExecu
     uint64 public actionCooldown;
 
     uint64 public lastActionTime;
+    /// Emergency deleverage has its own cooldown so no other action can lock it out.
+    uint64 public lastEmergencyTime;
     uint128 public nextCloid;
     bytes32 public pendingIntentId;
     uint256 public depositedUsd6;
@@ -107,7 +115,7 @@ contract MultiAssetLongShortPerpStrategy is BaseAccumulationStrategy, IPerpExecu
     event CuratorSet(address indexed next);
     event ActionCooldownSet(uint64 cooldown);
     event SweepBountyLowered(uint16 bountyBps);
-    event HarvestFundedPerp(uint256 yieldShares, uint256 fundingAmount, uint64 usd6);
+    event HarvestFundedPerp(uint256 fundingAmount, uint64 usd6);
     event TradeSubmitted(
         uint32 indexed asset,
         bool isBuy,
@@ -145,8 +153,15 @@ contract MultiAssetLongShortPerpStrategy is BaseAccumulationStrategy, IPerpExecu
         fundingDecimals = IStrategyToken(cfg.fundingToken).decimals();
         rewardToken = cfg.rewardToken;
         spotSwapPool = cfg.spotSwapPool;
+        spotSwapPoolId = _poolId(cfg.spotSwapPool);
         spotSwapAdapter = cfg.spotSwapAdapter;
+        if (cfg.swapRoute.length != 0) {
+            _initSwapRoute(
+                cfg.spotSwapAdapter, cfg.fundingToken, cfg.rewardToken, cfg.swapRoute
+            );
+        }
         maxGrossLeverageBps = cfg.maxGrossLeverageBps;
+        skimMaxLeverageBps = cfg.skimMaxLeverageBps;
         emergencyLeverageBps = cfg.emergencyLeverageBps;
         maxAssetNotionalBps = cfg.maxAssetNotionalBps;
         profitSkimBps = cfg.profitSkimBps;
@@ -164,6 +179,9 @@ contract MultiAssetLongShortPerpStrategy is BaseAccumulationStrategy, IPerpExecu
         for (uint256 i; i < count; i++) {
             uint32 a = cfg.assets[i];
             if (isAllowedAsset[a]) revert InvalidAssets();
+            // Reverts on a lane that cannot read this market (for example decimals not set):
+            // the emergency path reads every leg, so one unreadable asset would block it.
+            cfg.lane.livePosition(a);
             isAllowedAsset[a] = true;
             allowedAssets.push(a);
         }
@@ -214,16 +232,14 @@ contract MultiAssetLongShortPerpStrategy is BaseAccumulationStrategy, IPerpExecu
 
     /// @notice Called by `IndexYieldVault.harvest()`. Converts harvested shares into
     /// `fundingToken` and deposits isolated margin into `lane`.
-    function executeHarvest(uint256 yieldShares, bytes calldata)
-        external
-        nonReentrant
-        onlyVault
-        returns (uint256)
-    {
-        if (yieldShares == 0) revert ZeroAmount();
-        (address[] memory tokens, uint256[] memory received) = _exitIndexPool(yieldShares);
+    function executeHarvest(
+        address[] calldata tokensIn,
+        uint256[] calldata amounts,
+        bytes calldata
+    ) external nonReentrant onlyVault returns (uint256) {
+        (address[] memory tokens, uint256[] memory received) = _pullFees(tokensIn, amounts);
         (uint256 fundingAmount, uint256 swappedOut, uint256 swappedUsd) =
-            _swapBasketOnPool(indexPool, tokens, received, fundingToken);
+            _swapBasketOnPool(poolId, tokens, received, fundingToken);
         if (fundingAmount == 0) revert NothingConverted();
         _enforceSwapFloor(swappedUsd, fundingToken, swappedOut);
 
@@ -234,7 +250,7 @@ contract MultiAssetLongShortPerpStrategy is BaseAccumulationStrategy, IPerpExecu
         fundingToken.safeApprove(address(lane), 0);
         lastDepositTime = uint64(block.timestamp);
         depositedUsd6 += usd6;
-        emit HarvestFundedPerp(yieldShares, fundingAmount, usd6);
+        emit HarvestFundedPerp(fundingAmount, usd6);
         return 0;
     }
 
@@ -248,7 +264,7 @@ contract MultiAssetLongShortPerpStrategy is BaseAccumulationStrategy, IPerpExecu
         returns (bytes32 intentId)
     {
         if (!isAllowedAsset[asset]) revert AssetNotAllowed();
-        if (_coolingDown()) revert CooldownActive();
+        if (_coolingDown(lastActionTime)) revert CooldownActive();
         if (notionalUsd6 < minOrderNotionalUsd6) revert InvalidParams();
         _forgetLiquidatedMargin();
 
@@ -268,22 +284,19 @@ contract MultiAssetLongShortPerpStrategy is BaseAccumulationStrategy, IPerpExecu
     /// (which can only be swept to `vault`), never touching `depositedUsd6` or breaching
     /// `maxGrossLeverageBps`.
     function withdrawProfit(uint64 usd6) external nonReentrant onlyCurator {
-        if (_coolingDown()) revert CooldownActive();
+        if (_coolingDown(lastActionTime)) revert CooldownActive();
         if (usd6 < minSkimUsd6) revert NothingToSkim();
         _forgetLiquidatedMargin();
         _executeProfitWithdraw(usd6);
     }
 
     /// @notice Permissionless safety valve: if gross leverage exceeds `emergencyLeverageBps`, any
-    /// keeper can force a `reduceOnly` trim on any open allowlisted market.
-    function emergencyDeleverage(uint32 asset)
-        external
-        nonReentrant
-        returns (bytes32 intentId)
-    {
-        if (!isAllowedAsset[asset]) revert AssetNotAllowed();
+    /// keeper can force a `reduceOnly` trim of the largest open leg.
+    /// @dev The contract picks the leg and uses its own cooldown: a caller-chosen dust leg, or
+    /// any other action, would otherwise lock the valve for a full `actionCooldown`.
+    function emergencyDeleverage() external nonReentrant returns (bytes32 intentId) {
         if (emergencyLeverageBps == 0) revert NotEmergency();
-        if (_coolingDown()) revert CooldownActive();
+        if (_coolingDown(lastEmergencyTime)) revert CooldownActive();
 
         IPerpExecutionLane.MarginState memory margin = lane.marginState();
         uint256 equity =
@@ -292,7 +305,7 @@ contract MultiAssetLongShortPerpStrategy is BaseAccumulationStrategy, IPerpExecu
         uint256 levBps = _leverageBps(equity, portNtl);
         if (levBps <= emergencyLeverageBps) revert NotEmergency();
 
-        IPerpExecutionLane.PerpPosition memory pos = lane.livePosition(asset);
+        (uint32 asset, IPerpExecutionLane.PerpPosition memory pos) = _largestLeg();
         if (pos.szi == 0) revert InvalidReduceSide();
         if (pos.notionalUsd6 == 0) revert InvalidReduceSide();
 
@@ -310,7 +323,23 @@ contract MultiAssetLongShortPerpStrategy is BaseAccumulationStrategy, IPerpExecu
         uint64 limitPx;
         uint64 sz;
         (intentId,, sz, limitPx) = _submitQuotedOrder(asset, isBuy, trim, true);
+        lastEmergencyTime = uint64(block.timestamp);
         emit EmergencyDeleveraged(asset, msg.sender, intentId, sz, limitPx);
+    }
+
+    function _largestLeg()
+        internal
+        view
+        returns (uint32 largest, IPerpExecutionLane.PerpPosition memory pos)
+    {
+        uint256 count = allowedAssets.length;
+        for (uint256 i; i < count; i++) {
+            IPerpExecutionLane.PerpPosition memory p = lane.livePosition(allowedAssets[i]);
+            if (p.notionalUsd6 > pos.notionalUsd6) {
+                pos = p;
+                largest = allowedAssets[i];
+            }
+        }
     }
 
     function _submitQuotedOrder(uint32 asset, bool isBuy, uint256 notionalUsd6, bool reduceOnly)
@@ -337,9 +366,12 @@ contract MultiAssetLongShortPerpStrategy is BaseAccumulationStrategy, IPerpExecu
     }
 
     /// @notice Permissionless profit ratchet: withdraws `profitSkimBps` of equity above
-    /// `depositedUsd6` whenever free margin is available and post-withdraw leverage stays safe.
+    /// `depositedUsd6` whenever free margin is available and post-withdraw gross leverage stays
+    /// at or below `skimMaxLeverageBps`.
+    /// @dev The share of profit that stays behind is booked into `depositedUsd6`, so repeated
+    /// calls cannot skim the same profit again.
     function skimProfits() external nonReentrant returns (uint64 skimmedUsd6) {
-        if (_coolingDown()) revert CooldownActive();
+        if (_coolingDown(lastActionTime)) revert CooldownActive();
         _forgetLiquidatedMargin();
         IPerpExecutionLane.MarginState memory margin = lane.marginState();
         uint256 equity =
@@ -347,7 +379,7 @@ contract MultiAssetLongShortPerpStrategy is BaseAccumulationStrategy, IPerpExecu
         if (equity < depositedUsd6 + minSkimUsd6) revert NothingToSkim();
 
         uint256 profit = equity - depositedUsd6;
-        uint256 minSafeEq = uint256(margin.ntlPosUsd6).fullMulDivUp(10_000, maxGrossLeverageBps);
+        uint256 minSafeEq = uint256(margin.ntlPosUsd6).fullMulDivUp(10_000, skimMaxLeverageBps);
         if (equity <= minSafeEq) revert NothingToSkim();
         uint256 maxSafe = equity - minSafeEq;
 
@@ -358,6 +390,8 @@ contract MultiAssetLongShortPerpStrategy is BaseAccumulationStrategy, IPerpExecu
         if (skim > type(uint64).max) revert AmountOverflow();
 
         skimmedUsd6 = uint64(skim);
+        // Compound in proportion to what was withdrawn, so a clamped skim keeps its split.
+        depositedUsd6 += skim * (10_000 - profitSkimBps) / profitSkimBps;
         lastActionTime = uint64(block.timestamp);
         pendingIntentId = bytes32(0);
         lane.withdrawMargin(skimmedUsd6, address(this));
@@ -377,17 +411,22 @@ contract MultiAssetLongShortPerpStrategy is BaseAccumulationStrategy, IPerpExecu
         if (intentId != pendingIntentId) return;
         pendingIntentId = bytes32(0);
         lastActionTime = 0;
+        lastEmergencyTime = 0;
     }
 
     function sweepProfits() external returns (uint256 rewardSent, uint256 keeperPaid) {
         return sweepProfits(0, "");
     }
 
+    /// @param swapData Empty for the fixed `swapRoute`. Non-empty only from the curator and only
+    /// when no route is fixed (a per-swap aggregator adapter): a caller-chosen route can keep
+    /// the whole oracle slippage allowance.
     function sweepProfits(uint256 maxAmount, bytes memory swapData)
         public
         nonReentrant
         returns (uint256 rewardSent, uint256 keeperPaid)
     {
+        _checkSwapData(swapData, curator);
         lane.claimWithdrawn(fundingToken, address(this));
         uint256 available = fundingToken.balanceOf(address(this));
         if (maxAmount != 0) {
@@ -501,12 +540,13 @@ contract MultiAssetLongShortPerpStrategy is BaseAccumulationStrategy, IPerpExecu
         if (rewardToken == fundingToken) return available;
         uint256 usdVal = oracle.valueUsd(fundingToken, available);
         if (address(spotSwapAdapter) != address(0)) {
+            if (swapData.length == 0) swapData = swapRoute;
             uint256 minOut = _minOutputFromUsd(usdVal, rewardToken);
             return _swapViaAdapter(
                 spotSwapAdapter, fundingToken, rewardToken, available, minOut, swapData
             );
         }
-        outAmount = _swapExactIn(spotSwapPool, fundingToken, rewardToken, available);
+        outAmount = _swapExactIn(spotSwapPoolId, fundingToken, rewardToken, available);
         _enforceOracleFloor(usdVal, rewardToken, outAmount);
     }
 
@@ -519,9 +559,9 @@ contract MultiAssetLongShortPerpStrategy is BaseAccumulationStrategy, IPerpExecu
         if (equity < depositedUsd6) depositedUsd6 = equity;
     }
 
-    function _coolingDown() internal view returns (bool) {
-        if (lastActionTime == 0) return false;
-        return block.timestamp < uint256(lastActionTime) + uint256(actionCooldown);
+    function _coolingDown(uint64 last) internal view returns (bool) {
+        if (last == 0) return false;
+        return block.timestamp < uint256(last) + uint256(actionCooldown);
     }
 
     function _reducesOpposite(int64 szi, bool isBuy) internal pure returns (bool) {
@@ -563,6 +603,8 @@ contract MultiAssetLongShortPerpStrategy is BaseAccumulationStrategy, IPerpExecu
         if (cfg.actionCooldown > MAX_ACTION_COOLDOWN) revert InvalidParams();
         if (cfg.maxGrossLeverageBps < MIN_ALLOWED_LEV_BPS) revert InvalidLeverageBands();
         if (cfg.maxGrossLeverageBps > MAX_ALLOWED_LEV_BPS) revert InvalidLeverageBands();
+        if (cfg.skimMaxLeverageBps == 0) revert InvalidLeverageBands();
+        if (cfg.skimMaxLeverageBps >= cfg.maxGrossLeverageBps) revert InvalidLeverageBands();
         if (cfg.emergencyLeverageBps != 0) {
             if (cfg.emergencyLeverageBps < cfg.maxGrossLeverageBps) {
                 revert InvalidLeverageBands();

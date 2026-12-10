@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
-import { Test } from "forge-std/Test.sol";
+import { ERC20 } from "solady/tokens/ERC20.sol";
 import { CoreWriterLib } from "../src/elysium/CoreWriterLib.sol";
 import { CoreWriterPerpLane } from "../src/elysium/CoreWriterPerpLane.sol";
 import { HyperCoreOracle } from "../src/elysium/HyperCoreOracle.sol";
@@ -11,6 +11,7 @@ import {
     IPerpExecutionLane
 } from "../src/interfaces/IPerpExecutionLane.sol";
 import { ChainlinkOracle } from "../src/oracles/ChainlinkOracle.sol";
+import { BaseAccumulationStrategy } from "../src/strategies/BaseAccumulationStrategy.sol";
 import { PerpRatchetStrategy } from "../src/strategies/PerpRatchetStrategy.sol";
 import { IndexYieldVault } from "../src/vault/IndexYieldVault.sol";
 import { IndexYieldVaultFactory } from "../src/vault/IndexYieldVaultFactory.sol";
@@ -22,13 +23,13 @@ import {
     MockUint64Precompile,
     MockWithdrawablePrecompile
 } from "./mocks/MockHyperCorePrecompiles.sol";
-import { MockIndexPool, MockIndexPoolFactory } from "./mocks/MockIndexPool.sol";
+import { StrategyWorld } from "./utils/StrategyWorld.sol";
 
-contract PerpRatchetStrategyTest is Test {
+contract PerpRatchetStrategyTest is StrategyWorld {
     MockERC20 internal usdc;
     MockERC20 internal whype;
-    MockIndexPool internal pool;
-    MockIndexPoolFactory internal poolFactory;
+    uint256 internal poolId;
+    ERC20 internal pool;
     IndexYieldVaultFactory internal vaultFactory;
     HyperCoreOracle internal oracle;
 
@@ -36,15 +37,20 @@ contract PerpRatchetStrategyTest is Test {
     PerpRatchetStrategy internal strategy;
     IndexYieldVault internal vault;
 
-    address internal admin = address(0xAD11);
+    address internal oracleAdmin = address(0xAD11);
     address internal curator = address(0xC0FFEE);
     address internal alice = address(0xA11CE);
     address internal keeper = address(0xBEEF);
     address internal bridgeAddr = address(0x2222222222222222222222222222222222222222);
 
     uint32 internal constant HYPE_PERP = 159;
+    // Sandwich skews (bps of the pool's USDC) measured against the 1% floor: a $200 sweep's
+    // shortfall to the oracle is 31 bps unskewed, 61 bps at 15 and 130 bps at 50.
+    uint256 internal constant SWEEP_SKEW_INSIDE_BPS = 15;
+    uint256 internal constant SWEEP_SKEW_OUTSIDE_BPS = 50;
 
-    function setUp() public {
+    function setUp() public virtual override {
+        super.setUp();
         vm.etch(HyperCorePrecompiles.POSITION, address(new MockPositionPrecompile()).code);
         vm.etch(
             HyperCorePrecompiles.WITHDRAWABLE, address(new MockWithdrawablePrecompile()).code
@@ -61,8 +67,9 @@ contract PerpRatchetStrategyTest is Test {
         usdc = new MockERC20("USDC", "USDC", 6);
         whype = new MockERC20("WHYPE", "WHYPE", 18);
 
-        oracle = new HyperCoreOracle(admin, address(0), address(0), address(0), address(0));
-        vm.startPrank(admin);
+        oracle =
+            new HyperCoreOracle(oracleAdmin, address(0), address(0), address(0), address(0));
+        vm.startPrank(oracleAdmin);
         oracle.setFixedFeed(address(usdc), 1e18);
         oracle.setFeed(address(whype), HyperCoreOracle.FeedKind.SPOT_PX, 107, 6, 0);
         vm.stopPrank();
@@ -81,19 +88,16 @@ contract PerpRatchetStrategyTest is Test {
         uint256[] memory bals = new uint256[](2);
         bals[0] = 5_000_000e6;
         bals[1] = 100_000e18;
+        (poolId, pool) = _createCustomPool(toks, wts, bals, 22_000e18, FEE);
 
-        pool = new MockIndexPool(toks, wts, bals, 1_000_000e18, 3e15);
-        usdc.mint(address(pool), bals[0]);
-        whype.mint(address(pool), bals[1]);
-        pool.setRefPrice(address(usdc), 1e18);
-        pool.setRefPrice(address(whype), 50e18);
-
-        poolFactory = new MockIndexPoolFactory();
-        poolFactory.registerPool(address(pool), true);
-        vaultFactory = new IndexYieldVaultFactory(poolFactory);
+        vaultFactory = new IndexYieldVaultFactory(pools);
 
         // Deploy Model C in Ratchet-to-Spot mode: index yield -> 3x Long HYPE perp -> WHYPE!
         (lane, strategy, vault) = _deployStack(address(whype), true);
+    }
+
+    function _accruePerpYield() internal {
+        _accruePoolFees(poolId, 5, 2_000);
     }
 
     function _coreLaneCfg() internal view returns (CoreWriterPerpLane.CoreLaneConfig memory) {
@@ -101,6 +105,7 @@ contract PerpRatchetStrategyTest is Test {
             coreWriter: address(0),
             coreBridgeTarget: bridgeAddr,
             coreUsdcToken: 0,
+            perpAsset: HYPE_PERP,
             perpPriceDecimals: 4,
             perpSzDecimals: 2,
             curator: curator,
@@ -157,8 +162,8 @@ contract PerpRatchetStrategyTest is Test {
         v = IndexYieldVault(vaultFactory.createVault(vCfg));
         s.bindVault(address(v));
 
-        pool.transfer(curator, 10_000e18);
-        pool.transfer(alice, 100_000e18);
+        pool.transfer(curator, 1_000e18);
+        pool.transfer(alice, 9_000e18);
 
         vm.startPrank(curator);
         pool.approve(address(v), 1_000e18);
@@ -172,8 +177,8 @@ contract PerpRatchetStrategyTest is Test {
     }
 
     function test_harvestOpens3xLongFromFlat() public {
-        // 10% index growth -> ~$9,090 harvested -> 3x notional ~$27,270 (~545 HYPE)
-        pool.setGrowthIndex(1.1e18);
+        // Real swaps accrue >$9,000 of USDC fees -> 3x notional >$27,000 (>540 HYPE)
+        _accruePerpYield();
         vm.prank(keeper);
         vault.harvest("");
 
@@ -207,13 +212,23 @@ contract PerpRatchetStrategyTest is Test {
         assertEq(plan.orderNotionalUsd6, 0);
 
         // Execute harvest -> deposits margin ONLY (usdClassTransfer, no order)
-        pool.setGrowthIndex(1.01e18);
+        _accruePoolFees(poolId, 1, 500);
         vm.prank(keeper);
         vault.harvest("");
 
         MockCoreWriter writer = MockCoreWriter(CoreWriterLib.CORE_WRITER);
         assertEq(writer.actionCount(), 1);
         assertEq(writer.actionAt(0).actionId, CoreWriterLib.ACTION_USD_CLASS_TRANSFER);
+    }
+
+    /// Audit D-15: a profit that clears `minSkimUsd6` while the skim itself does not used to
+    /// end the plan at NONE below `minLeverageBps`; it now falls through to the scale-in.
+    function test_profitTooSmallToSkimStillScalesIn() public {
+        // $60 equity, $155 notional => 2.58x (< 2.6x min); skim would be $8.33 (< $10 min).
+        MockMarginSummaryPrecompile(HyperCorePrecompiles.ACCOUNT_MARGIN_SUMMARY)
+            .setSummary(address(lane), 60e6, 20e6, 155e6, 60e6);
+        PerpRatchetStrategy.Plan memory plan = strategy.planAction(0);
+        assertEq(uint256(plan.kind), uint256(PerpRatchetStrategy.ActionKind.OPEN_OR_SCALE_IN));
     }
 
     function test_emergencyDeleverageReducesRiskOnSevereDrawdown() public {
@@ -301,10 +316,45 @@ contract PerpRatchetStrategyTest is Test {
 
     function test_sweepProfitsBlocksOracleSandwichInRatchetToSpotMode() public {
         usdc.mint(address(strategy), 200e6);
-        pool.setSwapSkewBps(500); // 5% worse than HyperCore oracle (> 1% maxSlippageBps)
+        uint256 fair = vm.snapshotState();
+
+        // A real USDC -> WHYPE swap that leaves the sweep just inside the 1% floor clears.
+        _skewPool(poolId, address(usdc), address(whype), SWEEP_SKEW_INSIDE_BPS);
+        (uint256 actual, uint256 minimum, uint256 shortfall) = _sweepQuote(200e6);
+        assertGe(shortfall, 50, "inside: >= 0.5x the limit");
+        assertLe(shortfall, 80, "inside: <= 0.8x the limit");
         vm.prank(keeper);
-        vm.expectRevert();
+        (uint256 sent, uint256 paid) = strategy.sweepProfits();
+        assertEq(sent + paid, actual);
+        assertGe(sent + paid, minimum);
+
+        // A sandwich pushing it just past the floor is refused at the exact oracle minimum.
+        vm.revertToState(fair);
+        _skewPool(poolId, address(usdc), address(whype), SWEEP_SKEW_OUTSIDE_BPS);
+        (actual, minimum, shortfall) = _sweepQuote(200e6);
+        assertGe(shortfall, 120, "outside: >= 1.2x the limit");
+        assertLe(shortfall, 150, "outside: <= 1.5x the limit");
+        vm.prank(keeper);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                BaseAccumulationStrategy.OracleSlippage.selector, actual, minimum
+            )
+        );
         strategy.sweepProfits();
+    }
+
+    /// @dev The sweep's USDC -> WHYPE swap: its output, the 1% oracle floor, and the shortfall
+    /// to the oracle in bps.
+    function _sweepQuote(uint256 usdcIn)
+        internal
+        view
+        returns (uint256 actual, uint256 minimum, uint256 shortfallBps)
+    {
+        (, actual) = pools.quoteSwap(poolId, address(usdc), address(whype), usdcIn, true);
+        uint256 expected =
+            oracle.valueUsd(address(usdc), usdcIn) * 1e18 / oracle.priceUsd(address(whype));
+        minimum = expected * (10_000 - strategy.maxSlippageBps()) / 10_000;
+        shortfallBps = 10_000 - actual * 10_000 / expected;
     }
 
     function test_liquidationResetLeavesPrincipalUntouchedAndReopensFresh() public {
@@ -315,8 +365,8 @@ contract PerpRatchetStrategyTest is Test {
         // Alice's principal in IndexYieldVault is 100% intact
         assertEq(vault.principalShares(), 10_000e18);
 
-        // Fresh index growth cleanly re-opens a new 3x position without any stuck state
-        pool.setGrowthIndex(1.05e18);
+        // Fresh swap fees cleanly re-open a new 3x position without any stuck state
+        _accruePoolFees(poolId, 1, 1_000);
         vm.prank(keeper);
         vault.harvest("");
 
@@ -329,7 +379,8 @@ contract PerpRatchetStrategyTest is Test {
         (CoreWriterPerpLane sLane, PerpRatchetStrategy sStrat, IndexYieldVault sVault) =
             _deployStack(address(usdc), false);
 
-        pool.setGrowthIndex(1.1e18);
+        _accruePerpYield();
+        uint256 usdcFee = _earnedToken(poolId, address(sVault), address(usdc));
         vm.prank(keeper);
         sVault.harvest("");
 
@@ -343,13 +394,15 @@ contract PerpRatchetStrategyTest is Test {
         assertFalse(reduceOnly);
         assertEq(sLane.perpAccount(), address(sLane));
 
-        // Direct USDC profit sweep streams USDC directly into vault
+        // Direct USDC profit sweep streams USDC directly into vault (on top of direct USDC fees)
+        uint256 owedBefore = sVault.rewardOwed();
+        assertEq(owedBefore, usdcFee);
         usdc.mint(address(sStrat), 500e6);
         vm.prank(keeper);
         (uint256 sent, uint256 paid) = sStrat.sweepProfits();
         assertEq(paid, 2_500_000);
         assertEq(sent, 497_500_000);
-        assertEq(sVault.rewardOwed(), sent);
+        assertEq(sVault.rewardOwed() - owedBefore, sent);
     }
 
     function testFuzz_planActionNeverIncreasesLeverageDuringDrawdown(
@@ -434,7 +487,7 @@ contract PerpRatchetStrategyTest is Test {
         vm.etch(HyperCorePrecompiles.WITHDRAWABLE, "");
         vm.etch(CoreWriterLib.CORE_WRITER, "");
 
-        pool.setGrowthIndex(1.1e18);
+        _accruePerpYield();
         evmVault.harvest("");
         assertGt(evmLane.totalDeposited(), 0);
         assertEq(evmLane.orderCount(), 1);

@@ -2,6 +2,7 @@
 pragma solidity 0.8.30;
 
 import { Test } from "forge-std/Test.sol";
+import { ERC20 } from "solady/tokens/ERC20.sol";
 import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
 import { IMorpho } from "../src/interfaces/IMorpho.sol";
 import { ISwapAdapter } from "../src/interfaces/ISwapAdapter.sol";
@@ -12,6 +13,7 @@ import {
     MorphoVaultRepayer
 } from "../src/lending/MorphoVaultRepayer.sol";
 import { ChainlinkOracle } from "../src/oracles/ChainlinkOracle.sol";
+import { BaseAccumulationStrategy } from "../src/strategies/BaseAccumulationStrategy.sol";
 import {
     IndexPoolAccumulationStrategy
 } from "../src/strategies/IndexPoolAccumulationStrategy.sol";
@@ -21,31 +23,26 @@ import { IndexYieldVaultFactory } from "../src/vault/IndexYieldVaultFactory.sol"
 import { MockERC20 } from "./mocks/MockERC20.sol";
 import { MockIndexPool, MockIndexPoolFactory } from "./mocks/MockIndexPool.sol";
 import { MockChainlinkAggregator, MockMorpho, MockMorphoVault } from "./mocks/MockMorpho.sol";
+import { PoolsWorld } from "./utils/PoolsWorld.sol";
 
-contract MorphoBorroTest is Test {
-    using FixedPointMathLib for uint256;
-
+/// @notice USDG ($1, 6 decimals), SPY ($600 Chainlink feed), the Chainlink oracle, Morpho and
+/// the Borro lending vaults bUSDG / bSPY, shared by both halves below.
+abstract contract MorphoWorld is Test {
     MockERC20 internal usdg;
     MockERC20 internal spy;
     MockChainlinkAggregator internal spyFeed;
     ChainlinkOracle internal oracle;
 
-    MockIndexPool internal pool;
-    MockIndexPoolFactory internal poolFactory;
-    IndexYieldVaultFactory internal vaultFactory;
-
     MockMorpho internal morpho;
     MockMorphoVault internal bUsdg;
     MockMorphoVault internal bSpy;
-    MorphoVaultRepayer internal vaultRepayer;
-    MorphoCollateralRepayer internal colRepayer;
 
     address internal curator = address(0xC0FFEE);
     address internal alice = address(0xA11CE);
     address internal bob = address(0xB0B);
     address internal keeper = address(0xBEEF);
 
-    function setUp() public {
+    function _setUpMarkets() internal {
         usdg = new MockERC20("USDG", "USDG", 6);
         spy = new MockERC20("SPY", "SPY", 18);
         spyFeed = new MockChainlinkAggregator(8, 600e8); // $600 SPY
@@ -55,6 +52,25 @@ contract MorphoBorroTest is Test {
         oracle.setFixedFeed(address(usdg), 1e18);
         oracle.setFeed(address(spy), address(spyFeed), 24 hours);
         vm.stopPrank();
+
+        morpho = new MockMorpho();
+        bUsdg = new MockMorphoVault(address(usdg), "Borro USDG", "bUSDG");
+        bSpy = new MockMorphoVault(address(spy), "Borro SPY", "bSPY");
+    }
+}
+
+/// @notice The oracle and the collateral repayer. `MorphoCollateralRepayer` (`src/lending`) is
+/// not ported to the `IndexPools` singleton (spec S15): it reads `growthIndex()`, so these
+/// tests stay on the old per-pool `MockIndexPool`. `audit/AuditPoC.t.sol` inherits this half.
+contract MorphoBorroTest is MorphoWorld {
+    using FixedPointMathLib for uint256;
+
+    MockIndexPool internal pool;
+    MockIndexPoolFactory internal poolFactory;
+    MorphoCollateralRepayer internal colRepayer;
+
+    function setUp() public {
+        _setUpMarkets();
 
         address[] memory toks = new address[](2);
         toks[0] = address(usdg);
@@ -74,14 +90,6 @@ contract MorphoBorroTest is Test {
 
         poolFactory = new MockIndexPoolFactory();
         poolFactory.registerPool(address(pool), true);
-        vaultFactory = new IndexYieldVaultFactory(poolFactory);
-
-        morpho = new MockMorpho();
-        bUsdg = new MockMorphoVault(address(usdg), "Borro USDG", "bUSDG");
-        bSpy = new MockMorphoVault(address(spy), "Borro SPY", "bSPY");
-
-        vaultRepayer =
-            new MorphoVaultRepayer(morpho, IRepayerVaultFactory(address(vaultFactory)), "");
         colRepayer = new MorphoCollateralRepayer(morpho, poolFactory, "");
 
         pool.transfer(curator, 20_000e18);
@@ -107,8 +115,15 @@ contract MorphoBorroTest is Test {
         spy.mint(address(this), 100e18);
         spy.approve(address(bSpy), 100e18);
         uint256 bSpyShares = bSpy.deposit(100e18, address(this));
-        vm.prank(curator);
-        oracle.setVaultFeed(address(bSpy));
+        // D-10: the feed carries a rate cap, and a cap below the live rate is refused.
+        uint256 rate = bSpy.convertToAssets(1e18);
+        vm.startPrank(curator);
+        vm.expectRevert(
+            abi.encodeWithSelector(ChainlinkOracle.RateAboveCap.selector, rate, rate - 1)
+        );
+        oracle.setVaultFeed(address(bSpy), rate - 1);
+        oracle.setVaultFeed(address(bSpy), rate * 115 / 100);
+        vm.stopPrank();
         uint256 valBefore = oracle.valueUsd(address(bSpy), bSpyShares);
         assertApproxEqRel(valBefore, 60_000e18, 0.001e18);
 
@@ -116,161 +131,15 @@ contract MorphoBorroTest is Test {
         spy.mint(address(bSpy), 10e18);
         uint256 valAfter = oracle.valueUsd(address(bSpy), bSpyShares);
         assertApproxEqRel(valAfter, 66_000e18, 0.001e18);
-    }
 
-    function test_morphoVaultLendingStrategyCompoundsIntoBorroBusdg() public {
-        MorphoVaultLendingStrategy strat = new MorphoVaultLendingStrategy(
-            address(pool),
-            oracle,
-            100,
-            bUsdg,
-            address(0),
-            address(0),
-            ISwapAdapter(address(0)),
-            ""
-        );
-        IndexYieldVault v = _createAndSeedVault(address(strat));
-
-        // 10% index growth -> ~$5,454 harvested -> lent directly into Borro bUSDG
-        pool.setGrowthIndex(1.1e18);
-        vm.prank(keeper);
-        (, uint256 bUsdgMinted,) = v.harvest("");
-        assertGt(bUsdgMinted, 0);
-        assertEq(usdg.allowance(address(strat), address(bUsdg)), 0);
-
-        // Simulate 10% lending interest earned inside Borro bUSDG while streaming!
-        usdg.mint(address(bUsdg), usdg.balanceOf(address(bUsdg)) / 10);
-
-        vm.warp(block.timestamp + 1 days);
-        vm.prank(alice);
-        uint256 aliceShares = v.claim();
-        assertGt(aliceShares, 0);
-
-        // Alice redeems her bUSDG and receives BOTH index yield + Borro lending interest!
-        vm.prank(alice);
-        uint256 usdgRedeemed = bUsdg.redeem(aliceShares, alice, alice);
-        assertGt(usdgRedeemed, 5_300e6);
-    }
-
-    function test_morphoVaultLendingRespectsDepositCapAndOracleSlippage() public {
-        MorphoVaultLendingStrategy strat = new MorphoVaultLendingStrategy(
-            address(pool),
-            oracle,
-            100,
-            bSpy,
-            address(0),
-            address(0),
-            ISwapAdapter(address(0)),
-            ""
-        );
-        IndexYieldVault v = _createAndSeedVault(address(strat));
-        pool.setGrowthIndex(1.1e18);
-
-        // Cap too low -> reverts DepositCapReached cleanly
-        bSpy.setCap(1e18);
-        vm.prank(keeper);
+        // D-10: a donation that pushes the share rate past the cap stops the feed instead of
+        // lowering the oracle floor of swaps that buy the share. The admin can raise the cap.
+        spy.mint(address(bSpy), 10e18);
         vm.expectRevert();
-        v.harvest("");
-
-        // Raise cap, skew pool 5% -> reverts OracleSlippage
-        bSpy.setCap(type(uint256).max);
-        pool.setSwapSkewBps(500);
-        vm.prank(keeper);
-        vm.expectRevert();
-        v.harvest("");
-
-        // Fair pool -> harvests into bSPY!
-        pool.setSwapSkewBps(0);
-        vm.prank(keeper);
-        (, uint256 bSpyOut,) = v.harvest("");
-        assertGt(bSpyOut, 0);
-    }
-
-    function test_vaultRepayerSelfRepaysAndOverflowsIntoBusdg() public {
-        // Vault accumulates raw USDG
-        IndexPoolAccumulationStrategy strat = new IndexPoolAccumulationStrategy(
-            address(pool),
-            oracle,
-            100,
-            address(usdg),
-            address(0),
-            address(0),
-            ISwapAdapter(address(0))
-        );
-        IndexYieldVault v = _createAndSeedVault(address(strat));
-
-        // Open a $3,000 USDG loan for Alice on Morpho (collateral = bSPY)
-        IMorpho.MarketParams memory mp = _setupMorphoLoan(alice, address(bSpy), 3_000e6);
-
-        // Alice configures VaultRepayer with overflowVault = bUSDG and 1% keeper bounty
-        vm.startPrank(alice);
-        vaultRepayer.configure(address(v), mp, alice, address(bUsdg), 100);
-        v.approve(address(vaultRepayer), v.balanceOf(alice));
-        vaultRepayer.stake(address(v), v.balanceOf(alice));
-        vm.stopPrank();
-
-        // Index grows 10% -> ~$4,900 USDG accrues to Alice -> covers full $3,000 debt + overflow!
-        pool.setGrowthIndex(1.1e18);
-        vm.prank(keeper);
-        v.harvest("");
-        vm.warp(block.timestamp + 1 days);
-
-        vm.prank(keeper);
-        (uint256 repaid, uint256 overflowLent, uint256 returned) =
-            vaultRepayer.repayFor(address(v), alice);
-
-        bytes32 id = keccak256(abi.encode(mp));
-        (, uint128 remainingShares,) = morpho.position(id, alice);
-        assertEq(remainingShares, 0); // Exact full payoff with zero dust!
-        assertGe(repaid, 3_000e6);
-        assertGt(overflowLent, 1_500e6); // Surplus auto-deposited into bUSDG!
-        assertEq(returned, 0);
-        assertGt(bUsdg.balanceOf(alice), 0);
-        assertGt(usdg.balanceOf(keeper), 0);
-
-        // Alice can unstake 100% of her IndexYieldVault principal shares at any time
-        uint256 staked = vaultRepayer.positionOf(address(v), alice).staked;
-        vm.prank(alice);
-        vaultRepayer.unstake(address(v), staked, alice);
-        assertEq(v.balanceOf(alice), staked);
-    }
-
-    function test_vaultRepayerComposesWithMorphoLendingVaultShares() public {
-        // Vault accumulates yield-bearing bUSDG directly!
-        MorphoVaultLendingStrategy strat = new MorphoVaultLendingStrategy(
-            address(pool),
-            oracle,
-            100,
-            bUsdg,
-            address(0),
-            address(0),
-            ISwapAdapter(address(0)),
-            ""
-        );
-        IndexYieldVault v = _createAndSeedVault(address(strat));
-
-        IMorpho.MarketParams memory mp = _setupMorphoLoan(alice, address(bSpy), 2_000e6);
-
-        vm.startPrank(alice);
-        vaultRepayer.configure(address(v), mp, alice, address(bUsdg), 50);
-        v.approve(address(vaultRepayer), v.balanceOf(alice));
-        vaultRepayer.stake(address(v), v.balanceOf(alice));
-        vm.stopPrank();
-
-        pool.setGrowthIndex(1.1e18);
-        vm.prank(keeper);
-        v.harvest("");
-        vm.warp(block.timestamp + 1 days);
-
-        // Repayer redeems ONLY enough bUSDG to clear the $2,000 debt and keeps the rest as bUSDG!
-        vm.prank(keeper);
-        (uint256 repaid,,) = vaultRepayer.repayFor(address(v), alice);
-        bytes32 id = keccak256(abi.encode(mp));
-        (, uint128 remainingShares,) = morpho.position(id, alice);
-
-        assertEq(remainingShares, 0);
-        assertGe(repaid, 2_000e6);
-        assertGt(bUsdg.balanceOf(alice), 0); // Remaining yield stays as bUSDG shares!
+        oracle.priceUsd(address(bSpy));
+        vm.prank(curator);
+        oracle.setVaultFeed(address(bSpy), rate * 125 / 100);
+        assertApproxEqRel(oracle.valueUsd(address(bSpy), bSpyShares), 72_000e18, 0.001e18);
     }
 
     function test_collateralRepayerZeroWrapSelfRepaysAndPreservesInvariant() public {
@@ -356,6 +225,224 @@ contract MorphoBorroTest is Test {
         assertEq(usdg.balanceOf(address(colRepayer)), 0);
         assertEq(usdg.allowance(address(colRepayer), address(morpho)), 0);
     }
+}
+
+/// @notice The lending strategies and the vault repayer, on vaults over a real `IndexPools`
+/// pool of USDG / SPY ($3M each, 1M shares). The vault's yield is the fees it collects; `_grow`
+/// donates to the pool so a holder earns what the old growth index gave it.
+contract MorphoLendingTest is MorphoWorld, PoolsWorld {
+    uint256 internal id;
+    ERC20 internal pool;
+    IndexYieldVaultFactory internal vaultFactory;
+    MorphoVaultRepayer internal vaultRepayer;
+
+    // Sandwich skews (bps of the pool's USDG) measured against the 1% floor: the harvest's USDG
+    // leg falls short of the oracle by 40 bps unskewed, 59 bps at 10 and 128 bps at 45.
+    uint256 internal constant SKEW_INSIDE_BPS = 10;
+    uint256 internal constant SKEW_OUTSIDE_BPS = 45;
+
+    function setUp() public override {
+        super.setUp();
+        _setUpMarkets();
+
+        address[] memory toks = new address[](2);
+        toks[0] = address(usdg);
+        toks[1] = address(spy);
+        uint256[] memory amounts = new uint256[](2);
+        amounts[0] = 3_000_000e6; // $3M USDG
+        amounts[1] = 5_000e18; // $3M SPY at $600
+        // This contract trades and donates with the rest.
+        usdg.mint(address(this), 1e30);
+        spy.mint(address(this), 1e30);
+        id = _startPoolOn(pools, toks, _equalWeights(2), amounts, 1_000_000e18);
+        pool = _share(id);
+
+        vaultFactory = new IndexYieldVaultFactory(pools);
+        vaultRepayer =
+            new MorphoVaultRepayer(morpho, IRepayerVaultFactory(address(vaultFactory)), "");
+
+        pool.transfer(curator, 20_000e18);
+        pool.transfer(alice, 100_000e18);
+        pool.transfer(bob, 100_000e18);
+    }
+
+    function test_morphoVaultLendingStrategyCompoundsIntoBorroBusdg() public {
+        MorphoVaultLendingStrategy strat = new MorphoVaultLendingStrategy(
+            address(pool),
+            oracle,
+            100,
+            bUsdg,
+            address(0),
+            address(0),
+            ISwapAdapter(address(0)),
+            "",
+            ""
+        );
+        IndexYieldVault v = _createAndSeedVault(address(strat));
+
+        // 10% index growth -> ~$5,454 harvested -> lent directly into Borro bUSDG
+        _grow(1.1e18);
+        vm.prank(keeper);
+        (uint256 bUsdgMinted,) = v.harvest("");
+        assertGt(bUsdgMinted, 0);
+        assertEq(usdg.allowance(address(strat), address(bUsdg)), 0);
+
+        // Simulate 10% lending interest earned inside Borro bUSDG while streaming!
+        usdg.mint(address(bUsdg), usdg.balanceOf(address(bUsdg)) / 10);
+
+        vm.warp(block.timestamp + 1 days);
+        vm.prank(alice);
+        uint256 aliceShares = v.claim();
+        assertGt(aliceShares, 0);
+
+        // Alice redeems her bUSDG and receives BOTH index yield + Borro lending interest!
+        vm.prank(alice);
+        uint256 usdgRedeemed = bUsdg.redeem(aliceShares, alice, alice);
+        assertGt(usdgRedeemed, 5_300e6);
+    }
+
+    function test_morphoVaultLendingRespectsDepositCapAndOracleSlippage() public {
+        MorphoVaultLendingStrategy strat = new MorphoVaultLendingStrategy(
+            address(pool),
+            oracle,
+            100,
+            bSpy,
+            address(0),
+            address(0),
+            ISwapAdapter(address(0)),
+            "",
+            ""
+        );
+        IndexYieldVault v = _createAndSeedVault(address(strat));
+        _grow(1.1e18);
+
+        // Cap too low -> reverts DepositCapReached cleanly
+        bSpy.setCap(1e18);
+        vm.prank(keeper);
+        vm.expectRevert();
+        v.harvest("");
+
+        // Raise cap. A real USDG -> SPY swap (SPY dear) leaving the harvest just inside the 1%
+        // floor clears.
+        bSpy.setCap(type(uint256).max);
+        uint256 fair = vm.snapshotState();
+        _skew(id, _indexOf(address(usdg)), _indexOf(address(spy)), SKEW_INSIDE_BPS);
+        (uint256 actual, uint256 minimum, uint256 shortfall) = _usdgLegQuote(v);
+        assertGe(shortfall, 50, "inside: >= 0.5x the limit");
+        assertLe(shortfall, 80, "inside: <= 0.8x the limit");
+        vm.prank(keeper);
+        v.harvest("");
+        assertGe(actual, minimum);
+
+        // A sandwich pushing it just past the floor is refused at the exact oracle minimum.
+        vm.revertToState(fair);
+        _skew(id, _indexOf(address(usdg)), _indexOf(address(spy)), SKEW_OUTSIDE_BPS);
+        (actual, minimum, shortfall) = _usdgLegQuote(v);
+        assertGe(shortfall, 120, "outside: >= 1.2x the limit");
+        assertLe(shortfall, 150, "outside: <= 1.5x the limit");
+        vm.prank(keeper);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                BaseAccumulationStrategy.OracleSlippage.selector, actual, minimum
+            )
+        );
+        v.harvest("");
+
+        // Fair pool -> harvests into bSPY!
+        vm.revertToState(fair);
+        vm.prank(keeper);
+        (uint256 bSpyOut,) = v.harvest("");
+        assertGt(bSpyOut, 0);
+    }
+
+    function test_vaultRepayerSelfRepaysAndOverflowsIntoBusdg() public {
+        // Vault accumulates raw USDG
+        IndexPoolAccumulationStrategy strat = new IndexPoolAccumulationStrategy(
+            address(pool),
+            oracle,
+            100,
+            address(usdg),
+            address(0),
+            address(0),
+            ISwapAdapter(address(0)),
+            ""
+        );
+        IndexYieldVault v = _createAndSeedVault(address(strat));
+
+        // Open a $3,000 USDG loan for Alice on Morpho (collateral = bSPY)
+        IMorpho.MarketParams memory mp = _setupMorphoLoan(alice, address(bSpy), 3_000e6);
+
+        // Alice configures VaultRepayer with overflowVault = bUSDG and 1% keeper bounty
+        vm.startPrank(alice);
+        vaultRepayer.configure(address(v), mp, alice, address(bUsdg), 100);
+        v.approve(address(vaultRepayer), v.balanceOf(alice));
+        vaultRepayer.stake(address(v), v.balanceOf(alice));
+        vm.stopPrank();
+
+        // Index grows 10% -> ~$4,900 USDG accrues to Alice -> covers full $3,000 debt + overflow!
+        _grow(1.1e18);
+        vm.prank(keeper);
+        v.harvest("");
+        vm.warp(block.timestamp + 1 days);
+
+        vm.prank(keeper);
+        (uint256 repaid, uint256 overflowLent, uint256 returned) =
+            vaultRepayer.repayFor(address(v), alice);
+
+        bytes32 id = keccak256(abi.encode(mp));
+        (, uint128 remainingShares,) = morpho.position(id, alice);
+        assertEq(remainingShares, 0); // Exact full payoff with zero dust!
+        assertGe(repaid, 3_000e6);
+        assertGt(overflowLent, 1_500e6); // Surplus auto-deposited into bUSDG!
+        assertEq(returned, 0);
+        assertGt(bUsdg.balanceOf(alice), 0);
+        assertGt(usdg.balanceOf(keeper), 0);
+
+        // Alice can unstake 100% of her IndexYieldVault principal shares at any time
+        uint256 staked = vaultRepayer.positionOf(address(v), alice).staked;
+        vm.prank(alice);
+        vaultRepayer.unstake(address(v), staked, alice);
+        assertEq(v.balanceOf(alice), staked);
+    }
+
+    function test_vaultRepayerComposesWithMorphoLendingVaultShares() public {
+        // Vault accumulates yield-bearing bUSDG directly!
+        MorphoVaultLendingStrategy strat = new MorphoVaultLendingStrategy(
+            address(pool),
+            oracle,
+            100,
+            bUsdg,
+            address(0),
+            address(0),
+            ISwapAdapter(address(0)),
+            "",
+            ""
+        );
+        IndexYieldVault v = _createAndSeedVault(address(strat));
+
+        IMorpho.MarketParams memory mp = _setupMorphoLoan(alice, address(bSpy), 2_000e6);
+
+        vm.startPrank(alice);
+        vaultRepayer.configure(address(v), mp, alice, address(bUsdg), 50);
+        v.approve(address(vaultRepayer), v.balanceOf(alice));
+        vaultRepayer.stake(address(v), v.balanceOf(alice));
+        vm.stopPrank();
+
+        _grow(1.1e18);
+        vm.prank(keeper);
+        v.harvest("");
+        vm.warp(block.timestamp + 1 days);
+
+        // Repayer redeems ONLY enough bUSDG to clear the $2,000 debt and keeps the rest as bUSDG!
+        vm.prank(keeper);
+        (uint256 repaid,,) = vaultRepayer.repayFor(address(v), alice);
+        bytes32 id = keccak256(abi.encode(mp));
+        (, uint128 remainingShares,) = morpho.position(id, alice);
+
+        assertEq(remainingShares, 0);
+        assertGe(repaid, 2_000e6);
+        assertGt(bUsdg.balanceOf(alice), 0); // Remaining yield stays as bUSDG shares!
+    }
 
     function test_longbowERC8021BuilderSuffixAppendedOnDepositAndRepay() public {
         // Exact official Longbow vector: "ABC1234" -> 0x4142433132333407018021...8021
@@ -368,12 +455,13 @@ contract MorphoBorroTest is Test {
             address(0),
             address(0),
             ISwapAdapter(address(0)),
+            "",
             "ABC1234"
         );
         assertEq(strat.builderSuffix(), expected);
 
         IndexYieldVault v = _createAndSeedVault(address(strat));
-        pool.setGrowthIndex(1.1e18);
+        _grow(1.1e18);
         vm.prank(keeper);
         v.harvest("");
         _assertEndsWith(bUsdg.lastDepositCalldata(), expected);
@@ -389,7 +477,8 @@ contract MorphoBorroTest is Test {
             address(usdg),
             address(0),
             address(0),
-            ISwapAdapter(address(0))
+            ISwapAdapter(address(0)),
+            ""
         );
         IndexYieldVault rawVault = _createAndSeedVault(address(rawStrat));
         IMorpho.MarketParams memory mp = _setupMorphoLoan(bob, address(bSpy), 1_500e6);
@@ -402,7 +491,7 @@ contract MorphoBorroTest is Test {
         lbRepayer.stake(address(rawVault), bShares);
         vm.stopPrank();
 
-        pool.setGrowthIndex(1.21e18);
+        _grow(1.21e18);
         rawVault.harvest("");
         vm.warp(block.timestamp + 1 days);
         lbRepayer.repayFor(address(rawVault), bob);
@@ -426,6 +515,7 @@ contract MorphoBorroTest is Test {
             address(0),
             address(0),
             ISwapAdapter(address(0)),
+            "",
             ""
         );
         IndexYieldVault v = _createAndSeedVault(address(strat));
@@ -437,7 +527,7 @@ contract MorphoBorroTest is Test {
         vaultRepayer.stake(address(v), v.balanceOf(alice));
         vm.stopPrank();
 
-        pool.setGrowthIndex(1.1e18);
+        _grow(1.1e18);
         vm.prank(keeper);
         v.harvest("");
         vm.warp(block.timestamp + 1 days);
@@ -462,6 +552,13 @@ contract MorphoBorroTest is Test {
         bUsdg.setReportZeroMaxRedeem(true);
         bUsdg.setLiquidLimit(500e6);
         uint256 chunkShares = bUsdg.previewDeposit(450e6);
+        // D-13: a chunk worth less than one loan-token unit reverts instead of burning shares.
+        uint256 dustShares = bUsdg.previewDeposit(1) - 1;
+        if (dustShares != 0) {
+            vm.prank(keeper);
+            vm.expectRevert(MorphoVaultRepayer.RedeemedNothing.selector);
+            vaultRepayer.repayFor(address(v), alice, dustShares);
+        }
         vm.prank(keeper);
         (uint256 repaid2,,) = vaultRepayer.repayFor(address(v), alice, chunkShares);
         assertApproxEqAbs(repaid2, 450e6, 2e6);
@@ -474,6 +571,42 @@ contract MorphoBorroTest is Test {
         assertEq(remShares, 0);
         assertGt(repaid3, 700e6);
         assertGt(bUsdg.balanceOf(alice), 0);
+    }
+
+    /// What the old `setGrowthIndex(growth)` gave a holder: `1 - 1 / growth` of its shares'
+    /// value, now paid as fees. Donates that fraction of the pool's value (grossed up for the
+    /// singleton's 30% donation cut), in both tokens, and lets the 24-hour release run out.
+    /// The SPY feed is refreshed after the wait.
+    function _grow(uint256 growth) internal {
+        uint256 fraction = 1e18 - uint256(1e36) / growth;
+        address[] memory list = pools.tokens(id);
+        uint256[] memory bals = pools.balances(id);
+        for (uint256 i; i < list.length; i++) {
+            admin.donate(id, list[i], bals[i] * fraction / 0.7e18);
+        }
+        vm.warp(block.timestamp + 1 days);
+        spyFeed.setAnswer(600e8, block.timestamp);
+    }
+
+    /// @dev The harvest's one swapped leg (USDG -> SPY; the SPY leg is lent as is): its output,
+    /// the 1% oracle floor, and the shortfall to the oracle in bps.
+    function _usdgLegQuote(IndexYieldVault v)
+        internal
+        view
+        returns (uint256 actual, uint256 minimum, uint256 shortfallBps)
+    {
+        (, uint256[] memory amounts) = v.harvestable();
+        uint256 usdgIn = amounts[_indexOf(address(usdg))];
+        (, actual) = pools.quoteSwap(id, address(usdg), address(spy), usdgIn, true);
+        uint256 expected =
+            oracle.valueUsd(address(usdg), usdgIn) * 1e18 / oracle.priceUsd(address(spy));
+        minimum = expected * 9_900 / 10_000;
+        shortfallBps = 10_000 - actual * 10_000 / expected;
+    }
+
+    function _indexOf(address token) internal view returns (uint256) {
+        address[] memory list = pools.tokens(id);
+        return list[0] == token ? 0 : 1;
     }
 
     function _assertEndsWith(bytes memory full, bytes memory suffix) internal pure {

@@ -5,16 +5,20 @@ import { ERC20 } from "solady/tokens/ERC20.sol";
 import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
 import { ReentrancyGuard } from "solady/utils/ReentrancyGuard.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
-import { IIndexPool } from "../interfaces/IIndexPool.sol";
+import { IIndexPools, IIndexShare } from "../interfaces/IIndexPools.sol";
 import { IIndexYieldVault } from "../interfaces/IIndexYieldVault.sol";
 import { IYieldStrategy } from "../interfaces/IYieldStrategy.sol";
 
-/// @notice Pooled ERC-4626-compatible vault over an SZR `IndexPool` share token.
-/// @dev Holds `IndexPool` shares directly, separates compounding `growthIndex()` yield using a
-/// strict high-water mark so principal invariant is preserved, and routes harvested yield shares
-/// to an immutable `IYieldStrategy`. Strategy output streams pro-rata to vault shareholders over
-/// `rewardPeriod` to prevent deposit-before-harvest sniping. Withdrawals never call the strategy
-/// or oracle and can never be paused.
+/// @notice Pooled ERC-4626-compatible vault over an SZR `IndexPools` pool share token.
+/// @dev Holds pool shares 1:1 with its own shares. The yield is the swap fees and donations the
+/// singleton pays the vault through `collect`, in the pool's tokens. Fees travel with a share
+/// transfer, so the vault collects before any share enters or leaves: strictly on deposit
+/// (a fee token that cannot be paid would let a flash depositor take the stuck fees) and
+/// best effort, gas-capped, on withdrawal (a fee token can never block an exit). Harvest
+/// approves the collected tokens to an immutable `IYieldStrategy`, which pulls them. Strategy
+/// output streams pro-rata to vault shareholders over `rewardPeriod` to prevent
+/// deposit-before-harvest sniping. Withdrawals never call the strategy or oracle and can never
+/// be paused. Spec: `docs/specs/index-pools-port.md`.
 contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
     using FixedPointMathLib for uint256;
     using SafeTransferLib for address;
@@ -47,9 +51,30 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
 
     uint256 public constant DEAD_SHARES = 1e6;
     address public constant DEAD = 0x000000000000000000000000000000000000dEaD;
-    /// Minimum pool share supply required before reading `growthIndex()`, preventing coarse
-    /// readings if the underlying `IndexPool` is emptied near `DEAD_SHARES`.
-    uint256 public constant MIN_POOL_SUPPLY = 1e12;
+
+    /// Gas forwarded to a best-effort `collect`: `COLLECT_GAS_BASE + COLLECT_GAS_PER_TOKEN * n`
+    /// for all `n` fee tokens at once, `COLLECT_GAS_ONE` for one. Least gas at which `collect`
+    /// succeeded in the worst state (first collect into a holder that holds none of the
+    /// tokens, fees earned and a donation releasing on every token), measured under the
+    /// Amsterdam rules (`FOUNDRY_PROFILE=amsterdam`, `test_measureCollectGas`,
+    /// `test_measureHeavyCollectGas`), against the caps:
+    /// - all of 2 tokens 604,208 (cap 1,260,000); all of 8 tokens 2,346,513 (cap 4,920,000);
+    ///   all of 8 tokens that each cost +300,000 gas per transfer 4,823,455, or two extra new
+    ///   storage slots 4,178,032, so a heavier real token still passes the all-token try.
+    /// - one token (it still releases and syncs every token) 340,618 of 2, 501,376 of 8,
+    ///   618,870 / 732,630 with one / two extra new slots (cap 760,000).
+    /// The budget is the transaction cap: a redeem with every token burning gas pays every cap,
+    /// 4,920,000 + 8 * 760,000 = 11,000,000 for 8 tokens, and the hardest such redeem
+    /// (stream running, operator, first-time receiver) measured 14,330,296, which still fits
+    /// when given 2,000,000 less than the 16,777,216 cap, directly or through a forwarder
+    /// (`test_livenessBoundWorstState8Tokens`). The all-token cap took the headroom; a larger
+    /// one-token cap would not fit beside it. Tokens heavier still fail the capped tries, and
+    /// the next strict deposit collects them with all gas.
+    uint256 public constant COLLECT_GAS_BASE = 40_000;
+    uint256 public constant COLLECT_GAS_PER_TOKEN = 610_000;
+    uint256 public constant COLLECT_GAS_ONE = 760_000;
+    /// Gas kept back at each capped try for the CALL itself and the 1/64 rule.
+    uint256 internal constant COLLECT_GAS_MARGIN = 20_000;
 
     uint64 public constant MIN_REWARD_PERIOD = 1 hours;
     uint64 public constant MAX_REWARD_PERIOD = 30 days;
@@ -62,6 +87,10 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
     uint256 internal constant BALANCE_GAS = 50_000;
 
     address public immutable indexPool;
+    IIndexPools public immutable pools;
+    uint256 public immutable poolId;
+    /// Gas forwarded to a best-effort `collect` of every fee token.
+    uint256 public immutable collectGasAll;
     address public immutable strategy;
     address public immutable outputToken;
     uint64 public immutable rewardPeriod;
@@ -77,9 +106,10 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
     uint16 public keeperBountyBps;
     uint256 public minHarvestShares;
 
+    /// Pool shares deposited. Never read from `balanceOf`, so donated shares are not principal.
     uint256 public principalShares;
-    uint256 public pendingYieldShares;
-    uint256 public lastGrowthIndex;
+    /// The pool's tokens, fixed at pool creation; `collect` pays fees in these.
+    address[] internal feeTokenList;
 
     RewardState internal reward;
     mapping(address holder => HolderState) internal holders;
@@ -94,7 +124,12 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
     error AlreadySeeded();
     error NotSeeded();
     error SeedTooSmall();
-    error PoolNotReady();
+    error UnknownPool();
+    error NestedPool();
+    error ShareAsOutput();
+    error CollectFailed();
+    error InsufficientGas();
+    error LengthMismatch();
     error DepositsPaused();
     error DepositCapExceeded();
     error TransferMismatch();
@@ -114,12 +149,8 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
         uint256 assets,
         uint256 shares
     );
-    event YieldAccrued(uint256 yieldShares, uint256 growthIndex, uint256 remainingPrincipal);
     event Harvested(
-        address indexed keeper,
-        uint256 sharesHarvested,
-        uint256 outputReceived,
-        uint256 keeperPaid
+        address indexed keeper, uint256[] amounts, uint256 outputReceived, uint256 keeperPaid
     );
     event RewardBooked(uint256 fresh, uint256 fee);
     event RewardClaimed(address indexed holder, address indexed recipient, uint256 amount);
@@ -145,10 +176,14 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
         }
         address out = IYieldStrategy(cfg.strategy).outputToken();
         if (out == address(0)) revert InvalidStrategy();
+        (IIndexPools pools_, uint256 poolId_) = _initPool(cfg.indexPool, out);
 
         vaultName = cfg.name;
         vaultSymbol = cfg.symbol;
         indexPool = cfg.indexPool;
+        pools = pools_;
+        poolId = poolId_;
+        collectGasAll = COLLECT_GAS_BASE + COLLECT_GAS_PER_TOKEN * feeTokenList.length;
         strategy = cfg.strategy;
         outputToken = out;
         rewardPeriod = cfg.rewardPeriod;
@@ -156,6 +191,25 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
         feeBps = cfg.feeBps;
         keeperBountyBps = cfg.keeperBountyBps;
         minHarvestShares = cfg.minHarvestShares;
+    }
+
+    /// @dev Resolves the share's singleton and pool id and stores the fee token list. Refuses
+    /// a nested pool (some fees would be unswappable inner-pool tokens) and an `outputToken`
+    /// that is a pool share (every reward payout would move fees with it).
+    function _initPool(address share, address out)
+        internal
+        returns (IIndexPools pools_, uint256 poolId_)
+    {
+        pools_ = IIndexPools(IIndexShare(share).pools());
+        if (address(pools_) == address(0)) revert ZeroAddress();
+        poolId_ = pools_.idOf(share);
+        if (poolId_ == 0) revert UnknownPool();
+        if (pools_.idOf(out) != 0) revert ShareAsOutput();
+        address[] memory list = pools_.tokens(poolId_);
+        for (uint256 index; index < list.length; index++) {
+            if (pools_.idOf(list[index]) != 0) revert NestedPool();
+        }
+        feeTokenList = list;
     }
 
     modifier onlyCurator() {
@@ -222,8 +276,8 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
     // Seeding and ERC-4626 principal operations
     // -------------------------------------------------------------------------
 
-    /// @notice First deposit by the curator. Locks `DEAD_SHARES` and records the starting
-    /// `growthIndex()` high-water mark.
+    /// @notice First deposit by the curator. Locks `DEAD_SHARES`. Collects first, strictly, so
+    /// fees on donated shares are the vault's and not the seeder's.
     function seed(uint256 assets, address receiver)
         external
         nonReentrant
@@ -234,10 +288,7 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
         if (receiver == address(0)) revert ZeroAddress();
         if (assets <= DEAD_SHARES) revert SeedTooSmall();
         if (assets > depositCap) revert DepositCapExceeded();
-        (bool ok, uint256 current) = _safeReadGrowthIndex();
-        if (!ok) revert PoolNotReady();
-
-        lastGrowthIndex = current;
+        _collectStrict();
         _pull(indexPool, assets);
         principalShares = assets;
         shares = assets - DEAD_SHARES;
@@ -254,7 +305,7 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
     {
         _checkDepositOpen(receiver);
         if (assets == 0) revert ZeroAmount();
-        _accrueYield();
+        _collectStrict();
         _checkpoint();
         uint256 supply = totalSupply();
         shares = assets.fullMulDiv(supply, principalShares);
@@ -273,7 +324,7 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
     {
         _checkDepositOpen(receiver);
         if (shares == 0) revert ZeroAmount();
-        _accrueYield();
+        _collectStrict();
         _checkpoint();
         uint256 supply = totalSupply();
         if (supply + shares > depositCap) revert DepositCapExceeded();
@@ -295,7 +346,7 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
         if (assets == 0) revert ZeroAmount();
         uint256 supply = totalSupply();
         if (supply == 0) revert NotSeeded();
-        _accrueYield();
+        _collect();
         _checkpoint();
         shares = assets.fullMulDivUp(supply, principalShares);
         if (shares == 0) revert ZeroAmount();
@@ -316,7 +367,7 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
         if (shares == 0) revert ZeroAmount();
         uint256 supply = totalSupply();
         if (supply == 0) revert NotSeeded();
-        _accrueYield();
+        _collect();
         _checkpoint();
         if (msg.sender != owner) _spendAllowance(owner, msg.sender, shares);
         assets = shares.fullMulDiv(principalShares, supply);
@@ -337,7 +388,7 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
         if (shares == 0) revert ZeroAmount();
         uint256 supply = totalSupply();
         if (supply == 0) revert NotSeeded();
-        _accrueYield();
+        _collect();
         _checkpoint();
         assets = shares.fullMulDiv(principalShares, supply);
         if (assets == 0) revert ZeroAmount();
@@ -354,51 +405,41 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
     // Yield accrual, permissionless harvest, and reward claims
     // -------------------------------------------------------------------------
 
-    /// @notice Separates accrued `IndexPool` growth into `pendingYieldShares` without invoking
-    /// the strategy.
-    function accrue() external nonReentrant returns (uint256 accrued) {
-        return _accrueYield();
+    /// @notice Permissionless best-effort collect of the vault's fees, booking any collected
+    /// `outputToken` into the reward stream. Returns false when the all-token collect failed
+    /// and the per-token retries ran; some token may then still be uncollected.
+    function collectFees() external nonReentrant returns (bool allCollected) {
+        allCollected = _collect();
+        _checkpoint();
     }
 
-    /// @notice Permissionless harvest. Sends `pendingYieldShares` to `strategy`, pays any keeper
-    /// bounty out of returned `outputToken`, and streams the net proceeds to shareholders.
+    /// @notice Permissionless harvest of the full balance of every fee token but `outputToken`.
+    /// Approves them to `strategy`, which pulls what it uses; pays any keeper bounty out of
+    /// returned `outputToken` and streams the net proceeds to shareholders.
+    /// @dev Reads and hands over every fee token, so one token whose `balanceOf` or transfer
+    /// reverts (paused, blocklisted, out of gas) makes this overload revert. Keepers then use
+    /// the `maxAmounts` overload with a 0 for that token; withdrawals are never affected.
     function harvest(bytes calldata strategyData)
         external
-        returns (uint256 sharesHarvested, uint256 outputReceived, uint256 keeperPaid)
+        nonReentrant
+        returns (uint256 outputReceived, uint256 keeperPaid)
     {
-        return harvest(type(uint256).max, strategyData);
+        uint256[] memory maxAmounts = new uint256[](feeTokenList.length);
+        for (uint256 index; index < maxAmounts.length; index++) {
+            maxAmounts[index] = type(uint256).max;
+        }
+        return _harvest(maxAmounts, strategyData);
     }
 
-    /// @notice As `harvest`, converting at most `maxShares`. Lets keepers work through a
-    /// backlog larger than the pool's swap depth or outflow limit in pieces.
-    function harvest(uint256 maxShares, bytes calldata strategyData)
-        public
+    /// @notice As `harvest`, handing over at most `maxAmounts[i]` of fee token `i` (aligned with
+    /// `feeTokens()`). Lets keepers work through a backlog larger than the pool's swap depth in
+    /// pieces, or skip a token that cannot move with a 0 (its balance is then not even read).
+    function harvest(uint256[] calldata maxAmounts, bytes calldata strategyData)
+        external
         nonReentrant
-        returns (uint256 sharesHarvested, uint256 outputReceived, uint256 keeperPaid)
+        returns (uint256 outputReceived, uint256 keeperPaid)
     {
-        uint256 supply = totalSupply();
-        if (supply <= DEAD_SHARES) revert NotSeeded();
-        _accrueYield();
-        _checkpoint();
-        sharesHarvested = pendingYieldShares;
-        if (sharesHarvested > maxShares) sharesHarvested = maxShares;
-        if (sharesHarvested == 0) revert NothingToHarvest();
-        if (sharesHarvested < minHarvestShares) revert BelowMinHarvest();
-
-        pendingYieldShares -= sharesHarvested;
-        indexPool.safeTransfer(strategy, sharesHarvested);
-
-        uint256 beforeOut = outputToken.balanceOf(address(this));
-        IYieldStrategy(strategy).executeHarvest(sharesHarvested, strategyData);
-        uint256 afterOut = outputToken.balanceOf(address(this));
-        if (afterOut > beforeOut) outputReceived = afterOut - beforeOut;
-
-        if (outputReceived != 0) {
-            keeperPaid = outputReceived * keeperBountyBps / 10_000;
-            if (keeperPaid != 0) outputToken.safeTransfer(msg.sender, keeperPaid);
-            _bookRewards(supply);
-        }
-        emit Harvested(msg.sender, sharesHarvested, outputReceived, keeperPaid);
+        return _harvest(maxAmounts, strategyData);
     }
 
     /// @notice Books any `outputToken` delivered asynchronously after a harvest (e.g. a strategy
@@ -437,11 +478,29 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
     }
 
     function totalAssets() public view returns (uint256) {
-        return principalShares - _previewAccrual();
+        return principalShares;
     }
 
-    function harvestableYieldShares() external view returns (uint256) {
-        return pendingYieldShares + _previewAccrual();
+    function feeTokens() external view returns (address[] memory) {
+        return feeTokenList;
+    }
+
+    /// @notice Per fee token, what a harvest could hand over: the vault's balance plus what
+    /// `collect` would pay it now. The `outputToken` entry is 0; it is streamed directly.
+    function harvestable()
+        external
+        view
+        returns (address[] memory tokens, uint256[] memory amounts)
+    {
+        tokens = feeTokenList;
+        amounts = pools.earned(poolId, address(this));
+        for (uint256 index; index < tokens.length; index++) {
+            if (tokens[index] == outputToken) {
+                amounts[index] = 0;
+                continue;
+            }
+            amounts[index] += ERC20(tokens[index]).balanceOf(address(this));
+        }
     }
 
     function convertToShares(uint256 assets) public view returns (uint256) {
@@ -458,10 +517,10 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
         return shares.fullMulDiv(totalAssets(), supply);
     }
 
+    /// @notice Does not go to 0 while a fee token cannot be collected, although `deposit` and
+    /// `mint` then revert `CollectFailed` (the vault cannot see that without collecting).
     function maxDeposit(address) external view returns (uint256) {
         if (depositsPaused) return 0;
-        (bool ok,) = _safeReadGrowthIndex();
-        if (!ok) return 0;
         uint256 supply = totalSupply();
         if (supply == 0) return 0;
         if (supply >= depositCap) return 0;
@@ -470,10 +529,9 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
         return room.fullMulDiv(totalAssets(), supply);
     }
 
+    /// @notice As `maxDeposit`: stays non-zero while deposits revert `CollectFailed`.
     function maxMint(address) external view returns (uint256) {
         if (depositsPaused) return 0;
-        (bool ok,) = _safeReadGrowthIndex();
-        if (!ok) return 0;
         uint256 supply = totalSupply();
         if (supply == 0) return 0;
         if (supply >= depositCap) return 0;
@@ -536,55 +594,114 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
         if (receiver == address(0)) revert ZeroAddress();
         if (depositsPaused) revert DepositsPaused();
         if (totalSupply() == 0) revert NotSeeded();
-        // With the index unreadable, yield cannot be split off first, and the new principal
-        // would later be skimmed for growth it never earned.
-        (bool ok,) = _safeReadGrowthIndex();
-        if (!ok) revert PoolNotReady();
     }
 
-    /// @dev Separates index-share growth into `pendingYieldShares` using a strict high-water mark.
-    /// Never reverts so withdrawals stay live even if the underlying `IndexPool` is unreadable.
-    function _accrueYield() internal returns (uint256 yieldShares) {
-        uint256 principal = principalShares;
-        uint256 baseline = lastGrowthIndex;
-        if (principal == 0) return 0;
-        if (baseline == 0) return 0;
-        (bool ok, uint256 current) = _safeReadGrowthIndex();
-        if (!ok) return 0;
-        if (current <= baseline) return 0;
-        yieldShares = principal.fullMulDiv(current - baseline, current);
-        if (yieldShares == 0) return 0;
-        principalShares = principal - yieldShares;
-        pendingYieldShares += yieldShares;
-        lastGrowthIndex = current;
-        emit YieldAccrued(yieldShares, current, principal - yieldShares);
-    }
-
-    function _previewAccrual() internal view returns (uint256) {
-        uint256 principal = principalShares;
-        uint256 baseline = lastGrowthIndex;
-        if (principal == 0) return 0;
-        if (baseline == 0) return 0;
-        (bool ok, uint256 current) = _safeReadGrowthIndex();
-        if (!ok) return 0;
-        if (current <= baseline) return 0;
-        return principal.fullMulDiv(current - baseline, current);
-    }
-
-    function _safeReadGrowthIndex() internal view returns (bool ok, uint256 current) {
-        uint256 poolSupply;
-        try IIndexPool(indexPool).totalSupply() returns (uint256 s) {
-            poolSupply = s;
-        } catch {
-            return (false, 0);
+    /// @dev Deposit path: every fee token must be paid, with all gas, or the deposit reverts.
+    /// A best-effort collect here would let a flash depositor take fees stuck behind a blocked
+    /// token (spec 2.3).
+    function _collectStrict() internal {
+        try pools.collect(poolId, feeTokenList) { }
+        catch {
+            revert CollectFailed();
         }
-        if (poolSupply < MIN_POOL_SUPPLY) return (false, 0);
-        try IIndexPool(indexPool).growthIndex() returns (uint256 idx) {
-            if (idx == 0) return (false, 0);
-            return (true, idx);
-        } catch {
-            return (false, 0);
+    }
+
+    /// @dev Withdraw and harvest path: one gas-capped try for every token, then one per token,
+    /// so a fee token that reverts or burns gas costs only its cap and never blocks an exit.
+    function _collect() internal returns (bool) {
+        address[] memory list = feeTokenList;
+        if (_tryCollect(list, collectGasAll)) return true;
+        address[] memory one = new address[](1);
+        for (uint256 index; index < list.length; index++) {
+            one[0] = list[index];
+            _tryCollect(one, COLLECT_GAS_ONE);
         }
+        return false;
+    }
+
+    /// @dev Forwards exactly `cap` gas: a caller who starves the call to make it fail (and take
+    /// uncollected fees with the shares) gets a revert instead.
+    function _tryCollect(address[] memory list, uint256 cap) internal returns (bool) {
+        if (gasleft() < cap * 64 / 63 + COLLECT_GAS_MARGIN) revert InsufficientGas();
+        try pools.collect{ gas: cap }(poolId, list) {
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    /// @dev Pool-share worth of the tokens handed to the strategy, which must reach
+    /// `minHarvestShares`: `sum(amount_i * weight_i / balance_i) * poolSupply`, weights in WAD.
+    function _checkHarvestFloor(uint256[] memory amounts) internal view {
+        uint256 floor = minHarvestShares;
+        if (floor == 0) return;
+        uint256[] memory weights = pools.weights(poolId);
+        uint256[] memory bals = pools.balances(poolId);
+        uint256 poolSupply = pools.totalSupply(poolId);
+        uint256 worth;
+        for (uint256 index; index < amounts.length; index++) {
+            if (amounts[index] == 0) continue;
+            if (bals[index] == 0) continue;
+            worth += amounts[index].fullMulDiv(weights[index] * poolSupply, bals[index] * 1e18);
+        }
+        if (worth < floor) revert BelowMinHarvest();
+    }
+
+    function _harvest(uint256[] memory maxAmounts, bytes calldata strategyData)
+        internal
+        returns (uint256 outputReceived, uint256 keeperPaid)
+    {
+        uint256 supply = totalSupply();
+        if (supply <= DEAD_SHARES) revert NotSeeded();
+        address[] memory list = feeTokenList;
+        if (maxAmounts.length != list.length) revert LengthMismatch();
+        _collect();
+        _checkpoint();
+        uint256[] memory amounts = _harvestAmounts(list, maxAmounts);
+        _checkHarvestFloor(amounts);
+
+        for (uint256 index; index < list.length; index++) {
+            if (amounts[index] != 0) {
+                list[index].safeApproveWithRetry(strategy, amounts[index]);
+            }
+        }
+        uint256 beforeOut = outputToken.balanceOf(address(this));
+        IYieldStrategy(strategy).executeHarvest(list, amounts, strategyData);
+        for (uint256 index; index < list.length; index++) {
+            if (amounts[index] != 0) list[index].safeApprove(strategy, 0);
+        }
+        uint256 afterOut = outputToken.balanceOf(address(this));
+        if (afterOut > beforeOut) outputReceived = afterOut - beforeOut;
+
+        if (outputReceived != 0) {
+            keeperPaid = outputReceived * keeperBountyBps / 10_000;
+            if (keeperPaid != 0) outputToken.safeTransfer(msg.sender, keeperPaid);
+            _bookRewards(supply);
+        }
+        emit Harvested(msg.sender, amounts, outputReceived, keeperPaid);
+    }
+
+    /// @dev `min(balance, maxAmounts[i])` per fee token; always 0 for `outputToken`, which
+    /// `_checkpoint` already streams and whose balance backs `reward.owed`.
+    function _harvestAmounts(address[] memory list, uint256[] memory maxAmounts)
+        internal
+        view
+        returns (uint256[] memory amounts)
+    {
+        amounts = new uint256[](list.length);
+        bool any;
+        for (uint256 index; index < list.length; index++) {
+            if (list[index] == outputToken) continue;
+            if (maxAmounts[index] == 0) continue;
+            // Plain read, all gas: a capped read would show a token with a costly `balanceOf`
+            // as 0 for ever and strand its fees. A token whose read fails blocks this harvest
+            // only; the keeper skips it with a 0 in `maxAmounts`.
+            uint256 held = ERC20(list[index]).balanceOf(address(this));
+            uint256 amount = held < maxAmounts[index] ? held : maxAmounts[index];
+            amounts[index] = amount;
+            if (amount != 0) any = true;
+        }
+        if (!any) revert NothingToHarvest();
     }
 
     function _checkpoint() internal {
@@ -598,7 +715,6 @@ contract IndexYieldVault is ERC20, ReentrancyGuard, IIndexYieldVault {
         (bool ok, uint256 held) = _readBalance(outputToken);
         if (!ok) return 0;
         uint256 reserved = reward.owed;
-        if (outputToken == indexPool) reserved += principalShares + pendingYieldShares;
         if (held <= reserved) return 0;
         fresh = held - reserved;
         uint256 fee = fresh * feeBps / 10_000;

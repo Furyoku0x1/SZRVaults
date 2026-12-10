@@ -21,17 +21,14 @@ contract MorphoVaultLendingStrategy is BaseAccumulationStrategy {
     address public immutable lendingAsset;
     address public immutable bridgeToken;
     address public immutable targetPool;
+    /// `IndexPools` id of `targetPool` (0 when unset).
+    uint256 public immutable targetPoolId;
     ISwapAdapter public immutable swapAdapter;
     bytes private _builderSuffix;
 
     error InvalidRoute();
 
-    event YieldLent(
-        uint256 yieldShares,
-        uint256 convertedUsd,
-        uint256 assetDeposited,
-        uint256 vaultSharesOut
-    );
+    event YieldLent(uint256 convertedUsd, uint256 assetDeposited, uint256 vaultSharesOut);
 
     constructor(
         address indexPool_,
@@ -41,6 +38,7 @@ contract MorphoVaultLendingStrategy is BaseAccumulationStrategy {
         address bridgeToken_,
         address targetPool_,
         ISwapAdapter swapAdapter_,
+        bytes memory swapRoute_,
         string memory builderCode_
     ) BaseAccumulationStrategy(indexPool_, oracle_, maxSlippageBps_) {
         if (address(lendingVault_) == address(0)) revert ZeroAddress();
@@ -60,7 +58,13 @@ contract MorphoVaultLendingStrategy is BaseAccumulationStrategy {
         lendingAsset = asset_;
         bridgeToken = twoHop ? bridgeToken_ : asset_;
         targetPool = targetPool_;
+        targetPoolId = _poolId(targetPool_);
         swapAdapter = swapAdapter_;
+        if (hasAdapter) {
+            _initSwapRoute(swapAdapter_, bridgeToken_, asset_, swapRoute_);
+        } else if (swapRoute_.length != 0) {
+            revert InvalidRoute();
+        }
         _builderSuffix = ERC8021Lib.encodeSuffix(builderCode_);
     }
 
@@ -75,23 +79,21 @@ contract MorphoVaultLendingStrategy is BaseAccumulationStrategy {
         return _builderSuffix;
     }
 
-    /// @notice Converts `yieldShares` into `lendingAsset`, enforces oracle slippage bounds, and
-    /// deposits into `lendingVault` for `vault`.
-    /// @param strategyData When `swapAdapter == 0`: optional `abi.encode(uint256 minVaultShares)`.
-    /// When `swapAdapter != 0`: `abi.encode(uint256 minVaultShares, bytes externalSwapData)`.
-    function executeHarvest(uint256 yieldShares, bytes calldata strategyData)
-        external
-        nonReentrant
-        onlyVault
-        returns (uint256 vaultSharesOut)
-    {
-        if (yieldShares == 0) revert ZeroAmount();
-        (uint256 keeperMinShares, bytes memory externalSwapData) =
-            _decodeStrategyData(strategyData);
+    /// @notice Converts the harvest's fee tokens into `lendingAsset`, enforces oracle
+    /// slippage bounds, and deposits into `lendingVault` for `vault`.
+    /// @param strategyData Optional `abi.encode(uint256 minVaultShares)`. The external route is
+    /// the immutable `swapRoute`; `harvest` is permissionless, so the caller never supplies one.
+    function executeHarvest(
+        address[] calldata tokensIn,
+        uint256[] calldata amounts,
+        bytes calldata strategyData
+    ) external nonReentrant onlyVault returns (uint256 vaultSharesOut) {
+        uint256 keeperMinShares =
+            strategyData.length == 0 ? 0 : abi.decode(strategyData, (uint256));
 
-        (address[] memory tokens, uint256[] memory received) = _exitIndexPool(yieldShares);
+        (address[] memory tokens, uint256[] memory received) = _pullFees(tokensIn, amounts);
         (uint256 intermediateOut, uint256 swappedOut, uint256 convertedUsd) =
-            _swapBasketOnPool(indexPool, tokens, received, bridgeToken);
+            _swapBasketOnPool(poolId, tokens, received, bridgeToken);
         if (intermediateOut == 0) revert NothingConverted();
 
         uint256 assetOut;
@@ -99,16 +101,11 @@ contract MorphoVaultLendingStrategy is BaseAccumulationStrategy {
             convertedUsd += oracle.valueUsd(bridgeToken, intermediateOut - swappedOut);
             uint256 minOut = _minOutputFromUsd(convertedUsd, lendingAsset);
             assetOut = _swapViaAdapter(
-                swapAdapter,
-                bridgeToken,
-                lendingAsset,
-                intermediateOut,
-                minOut,
-                externalSwapData
+                swapAdapter, bridgeToken, lendingAsset, intermediateOut, minOut, swapRoute
             );
         } else if (targetPool != address(0)) {
             convertedUsd += oracle.valueUsd(bridgeToken, intermediateOut - swappedOut);
-            assetOut = _swapExactIn(targetPool, bridgeToken, lendingAsset, intermediateOut);
+            assetOut = _swapExactIn(targetPoolId, bridgeToken, lendingAsset, intermediateOut);
             _enforceOracleFloor(convertedUsd, lendingAsset, assetOut);
         } else {
             assetOut = intermediateOut;
@@ -124,18 +121,6 @@ contract MorphoVaultLendingStrategy is BaseAccumulationStrategy {
         if (vaultSharesOut < keeperMinShares) {
             revert OracleSlippage(vaultSharesOut, keeperMinShares);
         }
-        emit YieldLent(yieldShares, convertedUsd, assetOut, vaultSharesOut);
-    }
-
-    function _decodeStrategyData(bytes calldata strategyData)
-        internal
-        view
-        returns (uint256 keeperMinShares, bytes memory externalSwapData)
-    {
-        if (strategyData.length == 0) return (0, "");
-        if (address(swapAdapter) != address(0)) {
-            return abi.decode(strategyData, (uint256, bytes));
-        }
-        keeperMinShares = abi.decode(strategyData, (uint256));
+        emit YieldLent(convertedUsd, assetOut, vaultSharesOut);
     }
 }

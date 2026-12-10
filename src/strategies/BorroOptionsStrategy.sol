@@ -80,7 +80,7 @@ contract BorroOptionsStrategy is BaseAccumulationStrategy {
     event CuratorNominated(address indexed next);
     event CuratorSet(address indexed next);
     event ClaimBountyLowered(uint16 newBountyBps);
-    event BudgetFunded(uint256 yieldShares, uint256 usdgAdded, uint256 totalBudget);
+    event BudgetFunded(uint256 usdgAdded, uint256 totalBudget);
     event AskFilled(
         uint256 indexed orderId, bytes32 indexed seriesId, uint128 units, uint256 premiumPaid
     );
@@ -166,21 +166,19 @@ contract BorroOptionsStrategy is BaseAccumulationStrategy {
     /// @notice Converts harvested `IndexPool` shares into `USDG` for buying options.
     /// @dev `strategyData` is ignored: harvests are permissionless, and letting the caller pick
     /// an ask let anyone sell the strategy a worthless option at the premium cap.
-    function executeHarvest(uint256 yieldShares, bytes calldata)
-        external
-        nonReentrant
-        onlyVault
-        returns (uint256)
-    {
-        if (yieldShares == 0) revert ZeroAmount();
-        (address[] memory tokens, uint256[] memory received) = _exitIndexPool(yieldShares);
+    function executeHarvest(
+        address[] calldata tokensIn,
+        uint256[] calldata amounts,
+        bytes calldata
+    ) external nonReentrant onlyVault returns (uint256) {
+        (address[] memory tokens, uint256[] memory received) = _pullFees(tokensIn, amounts);
         (uint256 usdgOut, uint256 swappedOut, uint256 swappedUsd) =
-            _swapBasketOnPool(indexPool, tokens, received, usdg);
+            _swapBasketOnPool(poolId, tokens, received, usdg);
         if (usdgOut == 0) revert NothingConverted();
         _enforceSwapFloor(swappedUsd, usdg, swappedOut);
 
         optionBudgetUsdg += usdgOut;
-        emit BudgetFunded(yieldShares, usdgOut, optionBudgetUsdg);
+        emit BudgetFunded(usdgOut, optionBudgetUsdg);
         return 0;
     }
 

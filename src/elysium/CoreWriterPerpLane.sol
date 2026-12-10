@@ -20,6 +20,8 @@ contract CoreWriterPerpLane is IPerpExecutionLane, ReentrancyGuard {
         address coreWriter;
         address coreBridgeTarget;
         uint64 coreUsdcToken;
+        /// First market, configured at construction with the two decimals below.
+        uint32 perpAsset;
         uint8 perpPriceDecimals;
         uint8 perpSzDecimals;
         address curator;
@@ -43,8 +45,6 @@ contract CoreWriterPerpLane is IPerpExecutionLane, ReentrancyGuard {
     address public immutable coreWriter;
     address public immutable coreBridgeTarget;
     uint64 public immutable coreUsdcToken;
-    uint8 public immutable perpPriceDecimals;
-    uint8 public immutable perpSzDecimals;
     address public immutable deployer;
 
     address public strategy;
@@ -69,6 +69,8 @@ contract CoreWriterPerpLane is IPerpExecutionLane, ReentrancyGuard {
     error ZeroPrice();
     error InvalidParams();
     error AmountOverflow();
+    error AssetNotConfigured(uint32 asset);
+    error AssetAlreadyConfigured(uint32 asset);
 
     event StrategyBound(address indexed strategy);
     event CuratorNominated(address indexed next);
@@ -85,15 +87,10 @@ contract CoreWriterPerpLane is IPerpExecutionLane, ReentrancyGuard {
     constructor(CoreLaneConfig memory cfg) {
         if (cfg.coreBridgeTarget == address(0)) revert ZeroAddress();
         if (cfg.curator == address(0)) revert ZeroAddress();
-        if (cfg.perpSzDecimals > PERP_MAX_DECIMALS) revert InvalidParams();
-        if (cfg.perpPriceDecimals + cfg.perpSzDecimals != PERP_MAX_DECIMALS) {
-            revert InvalidParams();
-        }
         coreWriter = cfg.coreWriter == address(0) ? CoreWriterLib.CORE_WRITER : cfg.coreWriter;
         coreBridgeTarget = cfg.coreBridgeTarget;
         coreUsdcToken = cfg.coreUsdcToken;
-        perpPriceDecimals = cfg.perpPriceDecimals;
-        perpSzDecimals = cfg.perpSzDecimals;
+        _setAssetDecimals(cfg.perpAsset, cfg.perpPriceDecimals, cfg.perpSzDecimals);
         curator = cfg.curator;
         deployer = msg.sender;
 
@@ -145,9 +142,18 @@ contract CoreWriterPerpLane is IPerpExecutionLane, ReentrancyGuard {
 
     /// @notice Configures per-asset HyperCore `(priceDecimals, szDecimals)` for multi-asset
     /// strategies trading heterogeneous markets (e.g. BTC + ETH + HYPE) through one lane.
+    /// @dev Set once per asset: HyperCore never changes a market's decimals, and rescaling a
+    /// live asset would move every limit price and size by a power of ten.
     function setAssetDecimals(uint32 asset, uint8 priceDec, uint8 szDec) external onlyCurator {
+        _setAssetDecimals(asset, priceDec, szDec);
+    }
+
+    function _setAssetDecimals(uint32 asset, uint8 priceDec, uint8 szDec) internal {
+        // The position precompile takes a uint16 perp index.
+        if (asset > type(uint16).max) revert InvalidParams();
         if (szDec > PERP_MAX_DECIMALS) revert InvalidParams();
         if (priceDec + szDec != PERP_MAX_DECIMALS) revert InvalidParams();
+        if (assetDecimals[asset].configured) revert AssetAlreadyConfigured(asset);
         assetDecimals[asset] =
             AssetDecimals({ configured: true, priceDecimals: priceDec, szDecimals: szDec });
         emit AssetDecimalsSet(asset, priceDec, szDec);
@@ -191,13 +197,13 @@ contract CoreWriterPerpLane is IPerpExecutionLane, ReentrancyGuard {
     }
 
     function livePosition(uint32 asset) external view returns (PerpPosition memory pos) {
+        (uint8 pDec, uint8 sDec) = _decimalsFor(asset);
         HyperCorePrecompiles.Position memory raw =
             HyperCorePrecompiles.position(positionTarget, address(this), uint16(asset));
         uint64 ntlUsd6;
         if (raw.szi != 0) {
             uint256 rawMark = HyperCorePrecompiles.markPx(markPxTarget, asset);
             if (rawMark != 0) {
-                (uint8 pDec, uint8 sDec) = _decimalsFor(asset);
                 uint256 absSz =
                     raw.szi > 0 ? uint256(int256(raw.szi)) : uint256(-int256(raw.szi));
                 uint256 markWad = rawMark * (10 ** (18 - pDec));
@@ -264,6 +270,7 @@ contract CoreWriterPerpLane is IPerpExecutionLane, ReentrancyGuard {
         returns (bytes32 intentId)
     {
         if (order.sz == 0) revert ZeroAmount();
+        _decimalsFor(order.asset);
         bytes memory action = CoreWriterLib.encodeLimitOrder(
             order.asset,
             order.isBuy,
@@ -315,7 +322,7 @@ contract CoreWriterPerpLane is IPerpExecutionLane, ReentrancyGuard {
 
     function _decimalsFor(uint32 asset) internal view returns (uint8 pDec, uint8 sDec) {
         AssetDecimals memory d = assetDecimals[asset];
-        if (d.configured) return (d.priceDecimals, d.szDecimals);
-        return (perpPriceDecimals, perpSzDecimals);
+        if (!d.configured) revert AssetNotConfigured(asset);
+        return (d.priceDecimals, d.szDecimals);
     }
 }

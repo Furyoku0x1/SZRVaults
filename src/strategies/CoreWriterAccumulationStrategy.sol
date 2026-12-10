@@ -134,11 +134,7 @@ contract CoreWriterAccumulationStrategy is BaseAccumulationStrategy, ERC20 {
     event CuratorSet(address indexed next);
     event SwitchedToNative();
     event CoreHarvestDispatched(
-        uint256 yieldShares,
-        uint256 fundingAmount,
-        uint256 fundedUsd,
-        uint256 receiptsMinted,
-        uint128 cloid
+        uint256 fundingAmount, uint256 fundedUsd, uint256 receiptsMinted, uint128 cloid
     );
     event SpotOrderRetried(uint64 limitPx, uint64 sz, uint128 cloid);
     event CoreWithdrawRequested(CoreMode mode, uint64 amount);
@@ -257,18 +253,16 @@ contract CoreWriterAccumulationStrategy is BaseAccumulationStrategy, ERC20 {
 
     /// @notice Converts harvested `IndexPool` shares into `fundingToken`, bridges to HyperCore,
     /// dispatches the configured `CoreWriter` action, and mints pro-rata receipt tokens to `vault`.
-    function executeHarvest(uint256 yieldShares, bytes calldata)
-        external
-        nonReentrant
-        onlyVault
-        returns (uint256 receipts)
-    {
-        if (yieldShares == 0) revert ZeroAmount();
+    function executeHarvest(
+        address[] calldata tokensIn,
+        uint256[] calldata amounts,
+        bytes calldata
+    ) external nonReentrant onlyVault returns (uint256 receipts) {
         // Value existing receipts before this harvest's tokens touch the strategy's balances.
         uint256 preUsd = _effectiveCoreUsd();
-        (address[] memory tokens, uint256[] memory received) = _exitIndexPool(yieldShares);
+        (address[] memory tokens, uint256[] memory received) = _pullFees(tokensIn, amounts);
         (uint256 fundingAmount, uint256 swappedOut, uint256 swappedUsd) =
-            _swapBasketOnPool(indexPool, tokens, received, fundingToken);
+            _swapBasketOnPool(poolId, tokens, received, fundingToken);
         _enforceSwapFloor(swappedUsd, fundingToken, swappedOut);
         // HyperCore credits whole wei only; anything finer would be lost in the bridge.
         fundingAmount -= fundingAmount % fundingBridgeUnit;
@@ -295,7 +289,7 @@ contract CoreWriterAccumulationStrategy is BaseAccumulationStrategy, ERC20 {
         uint128 cloid = _dispatchCoreAction(fundingAmount);
 
         _mint(vault, receipts);
-        emit CoreHarvestDispatched(yieldShares, fundingAmount, fundedUsd, receipts, cloid);
+        emit CoreHarvestDispatched(fundingAmount, fundedUsd, receipts, cloid);
     }
 
     /// @notice Permissionless retry for `SPOT_ORDER` mode if an earlier IOC order left unfilled

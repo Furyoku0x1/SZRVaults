@@ -4,8 +4,7 @@ pragma solidity 0.8.30;
 import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
 import { ReentrancyGuard } from "solady/utils/ReentrancyGuard.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
-import { IIndexPool } from "../interfaces/IIndexPool.sol";
-import { IIndexPoolFactory } from "../interfaces/IIndexPoolFactory.sol";
+import { IIndexPools } from "../interfaces/IIndexPools.sol";
 import { IIndexYieldVault } from "../interfaces/IIndexYieldVault.sol";
 import { ISwapAdapter } from "../interfaces/ISwapAdapter.sol";
 
@@ -18,10 +17,13 @@ interface IZapVaultFactory {
     function isVault(address vault) external view returns (bool);
 }
 
-/// @notice Stateless single-token zap for entering and exiting SZR `IndexPool`s and
-/// `IndexYieldVault`s from any pool ERC-20 or the native gas token (`HYPE` / `ETH`).
-/// @dev Spec: `docs/specs/index-pool-zap.md`. Holds no tokens or native gas between calls, has
-/// no owner, clears all approvals after use, and refunds any leftover join dust to `msg.sender`.
+/// @notice Stateless single-token zap for entering and exiting pools of the SZR `IndexPools`
+/// singleton and `IndexYieldVault`s from any pool ERC-20 or the native gas token (`HYPE` / `ETH`).
+/// @dev Spec: `docs/specs/index-pool-zap.md`, `docs/specs/index-pools-port.md` section 4. Pools
+/// are named by their share address. Holds no tokens, native gas or uncollected pool fees
+/// between calls, has no owner, clears all approvals after use, and refunds any leftover join
+/// dust to `msg.sender`. Shares pulled for an exit bring their holder's uncollected fees with
+/// them; the exit collects them in the same balance window and pays them out with the rest.
 contract IndexPoolZap is ReentrancyGuard {
     using FixedPointMathLib for uint256;
     using SafeTransferLib for address;
@@ -40,7 +42,7 @@ contract IndexPoolZap is ReentrancyGuard {
         uint256 deadline;
     }
 
-    IIndexPoolFactory public immutable indexPoolFactory;
+    IIndexPools public immutable pools;
     IZapVaultFactory public immutable vaultFactory;
     address public immutable wrappedNative;
 
@@ -92,16 +94,10 @@ contract IndexPoolZap is ReentrancyGuard {
         uint256 amountOut
     );
 
-    constructor(
-        IIndexPoolFactory indexPoolFactory_,
-        IZapVaultFactory vaultFactory_,
-        address wrappedNative_
-    ) {
-        if (address(indexPoolFactory_) == address(0)) {
-            revert ZeroAddress();
-        }
+    constructor(IIndexPools pools_, IZapVaultFactory vaultFactory_, address wrappedNative_) {
+        if (address(pools_) == address(0)) revert ZeroAddress();
         if (wrappedNative_ == address(0)) revert ZeroAddress();
-        indexPoolFactory = indexPoolFactory_;
+        pools = pools_;
         vaultFactory = vaultFactory_;
         wrappedNative = wrappedNative_;
     }
@@ -111,7 +107,7 @@ contract IndexPoolZap is ReentrancyGuard {
         if (msg.sender != wrappedNative) revert NotWrappedNative();
     }
 
-    /// @notice Single-token zap directly into an SZR `IndexPool`.
+    /// @notice Single-token zap directly into the pool whose share is `pool`.
     /// @param tokenIn Pool ERC-20 address, or `address(0)` for native gas (`HYPE` / `ETH`).
     /// @param swapAmounts Optional per-token input allocations to swap from `tokenIn` into each
     /// other pool token. Pass an empty array to auto-allocate by pool weights.
@@ -125,8 +121,8 @@ contract IndexPoolZap is ReentrancyGuard {
         uint256 deadline
     ) external payable nonReentrant returns (uint256 sharesOut) {
         _checkCommon(receiver, amountIn, deadline);
-        if (!indexPoolFactory.isPool(pool)) revert UnknownPool();
-        sharesOut = _joinFromSingleToken(pool, tokenIn, amountIn, swapAmounts, deadline);
+        uint256 id = _idOf(pool);
+        sharesOut = _joinFromSingleToken(id, tokenIn, amountIn, swapAmounts, deadline);
         if (sharesOut < minSharesOut) revert Slippage();
         pool.safeTransfer(receiver, sharesOut);
         emit ZappedJoin(msg.sender, pool, receiver, tokenIn, amountIn, sharesOut);
@@ -144,8 +140,8 @@ contract IndexPoolZap is ReentrancyGuard {
         uint256 deadline
     ) external payable nonReentrant returns (uint256 indexShares, uint256 vaultShares) {
         _checkCommon(receiver, amountIn, deadline);
-        address pool = _verifiedVaultPool(vault);
-        indexShares = _joinFromSingleToken(pool, tokenIn, amountIn, swapAmounts, deadline);
+        (address pool, uint256 id) = _verifiedVaultPool(vault);
+        indexShares = _joinFromSingleToken(id, tokenIn, amountIn, swapAmounts, deadline);
 
         pool.safeApproveWithRetry(vault, indexShares);
         vaultShares = IIndexYieldVault(vault).deposit(indexShares, receiver);
@@ -167,10 +163,10 @@ contract IndexPoolZap is ReentrancyGuard {
         returns (uint256 sharesOut)
     {
         _checkCommon(p.receiver, p.amountIn, p.deadline);
-        if (!indexPoolFactory.isPool(p.target)) revert UnknownPool();
+        uint256 id = _idOf(p.target);
         uint256 poolTokAmt = _swapInputViaAdapter(p);
         sharesOut = _joinFromHeldToken(
-            p.target, p.poolToken, p.poolToken, poolTokAmt, p.swapAmounts, p.deadline
+            id, p.poolToken, p.poolToken, poolTokAmt, p.swapAmounts, p.deadline
         );
         if (sharesOut < p.minOut) revert Slippage();
         p.target.safeTransfer(p.receiver, sharesOut);
@@ -187,10 +183,10 @@ contract IndexPoolZap is ReentrancyGuard {
         returns (uint256 indexShares, uint256 vaultShares)
     {
         _checkCommon(p.receiver, p.amountIn, p.deadline);
-        address pool = _verifiedVaultPool(p.target);
+        (address pool, uint256 id) = _verifiedVaultPool(p.target);
         uint256 poolTokAmt = _swapInputViaAdapter(p);
         indexShares = _joinFromHeldToken(
-            pool, p.poolToken, p.poolToken, poolTokAmt, p.swapAmounts, p.deadline
+            id, p.poolToken, p.poolToken, poolTokAmt, p.swapAmounts, p.deadline
         );
 
         pool.safeApproveWithRetry(p.target, indexShares);
@@ -214,9 +210,9 @@ contract IndexPoolZap is ReentrancyGuard {
         uint256 deadline
     ) external nonReentrant returns (uint256 amountOut) {
         _checkCommon(receiver, shares, deadline);
-        if (!indexPoolFactory.isPool(pool)) revert UnknownPool();
+        uint256 id = _idOf(pool);
         _pullExact(pool, shares);
-        amountOut = _exitToSingleToken(pool, shares, tokenOut, receiver, deadline);
+        amountOut = _exitToSingleToken(id, shares, tokenOut, receiver, deadline);
         if (amountOut < minAmountOut) revert Slippage();
         emit ZappedExit(msg.sender, pool, receiver, shares, tokenOut, amountOut);
     }
@@ -232,34 +228,36 @@ contract IndexPoolZap is ReentrancyGuard {
         uint256 deadline
     ) external nonReentrant returns (uint256 indexShares, uint256 amountOut) {
         _checkCommon(receiver, vaultShares, deadline);
-        address pool = _verifiedVaultPool(vault);
+        (, uint256 id) = _verifiedVaultPool(vault);
         // Redeeming directly from `msg.sender` settles accrued vault rewards onto `msg.sender`.
         indexShares = IIndexYieldVault(vault).redeem(vaultShares, address(this), msg.sender);
-        amountOut = _exitToSingleToken(pool, indexShares, tokenOut, receiver, deadline);
+        amountOut = _exitToSingleToken(id, indexShares, tokenOut, receiver, deadline);
         if (amountOut < minAmountOut) revert Slippage();
         emit ZappedRedeemVault(
             msg.sender, vault, receiver, vaultShares, indexShares, tokenOut, amountOut
         );
     }
 
-    /// @notice View estimate of `zapExit` output at current pool balances.
+    /// @notice Upper estimate of `zapExit` output: prices every leg at the pre-exit balances
+    /// and ignores each swap's effect on the next (and the exit's on the pool), so for a
+    /// multi-token exit it overstates. It also ignores the shares' uncollected fees. Callers
+    /// must apply their own tolerance to it before passing it as `minAmountOut`.
     function quoteZapExit(address pool, uint256 shares, address tokenOut)
         external
         view
         returns (uint256 amountOut)
     {
-        if (!indexPoolFactory.isPool(pool)) revert UnknownPool();
+        uint256 id = _idOf(pool);
         if (shares == 0) return 0;
         address resolvedOut = _resolve(tokenOut);
-        address[] memory tokens = IIndexPool(pool).tokens();
+        address[] memory tokens = pools.tokens(id);
         uint256 targetIdx = _findToken(tokens, resolvedOut);
-        uint256[] memory exited = IIndexPool(pool).previewExit(shares);
+        uint256[] memory exited = pools.previewExit(id, shares);
         amountOut = exited[targetIdx];
         for (uint256 index; index < tokens.length; index++) {
             if (index == targetIdx) continue;
             if (exited[index] == 0) continue;
-            try IIndexPool(pool)
-                .quoteSwap(tokens[index], resolvedOut, exited[index], true) returns (
+            try pools.quoteSwap(id, tokens[index], resolvedOut, exited[index], true) returns (
                 uint256, uint256 quoted
             ) {
                 amountOut += quoted;
@@ -271,6 +269,7 @@ contract IndexPoolZap is ReentrancyGuard {
         if (address(p.adapter) == address(0)) revert ZeroAddress();
         if (p.poolToken == address(0)) revert ZeroAddress();
         address resolvedIn = _resolve(p.tokenIn);
+        uint256 beforeIn = resolvedIn.balanceOf(address(this));
         _takeInput(p.tokenIn, p.amountIn);
 
         uint256 beforeOut = p.poolToken.balanceOf(address(this));
@@ -288,41 +287,44 @@ contract IndexPoolZap is ReentrancyGuard {
         uint256 afterOut = p.poolToken.balanceOf(address(this));
         if (afterOut > beforeOut) outAmt = afterOut - beforeOut;
         if (outAmt < p.minPoolTokenOut) revert Slippage();
+        // An adapter may hand back input it could not spend; return it to the caller.
+        uint256 leftover = resolvedIn.balanceOf(address(this)) - beforeIn;
+        if (leftover != 0) _sendOrUnwrap(p.tokenIn, msg.sender, leftover);
     }
 
     function _joinFromSingleToken(
-        address pool,
+        uint256 id,
         address tokenIn,
         uint256 amountIn,
         uint256[] calldata swapAmounts,
         uint256 deadline
     ) internal returns (uint256 shares) {
         address resolvedIn = _resolve(tokenIn);
-        address[] memory tokens = IIndexPool(pool).tokens();
+        address[] memory tokens = pools.tokens(id);
         uint256 inIdx = _findToken(tokens, resolvedIn);
         uint256[] memory swaps =
-            _resolveSwapAmounts(pool, tokens.length, inIdx, amountIn, swapAmounts);
+            _resolveSwapAmounts(id, tokens.length, inIdx, amountIn, swapAmounts);
         _takeInput(tokenIn, amountIn);
-        shares = _joinFromAllocated(pool, tokens, inIdx, tokenIn, amountIn, swaps, deadline);
+        shares = _joinFromAllocated(id, tokens, inIdx, tokenIn, amountIn, swaps, deadline);
     }
 
     function _joinFromHeldToken(
-        address pool,
+        uint256 id,
         address resolvedIn,
         address refundToken,
         uint256 amountIn,
         uint256[] calldata swapAmounts,
         uint256 deadline
     ) internal returns (uint256 shares) {
-        address[] memory tokens = IIndexPool(pool).tokens();
+        address[] memory tokens = pools.tokens(id);
         uint256 inIdx = _findToken(tokens, resolvedIn);
         uint256[] memory swaps =
-            _resolveSwapAmounts(pool, tokens.length, inIdx, amountIn, swapAmounts);
-        shares = _joinFromAllocated(pool, tokens, inIdx, refundToken, amountIn, swaps, deadline);
+            _resolveSwapAmounts(id, tokens.length, inIdx, amountIn, swapAmounts);
+        shares = _joinFromAllocated(id, tokens, inIdx, refundToken, amountIn, swaps, deadline);
     }
 
     function _joinFromAllocated(
-        address pool,
+        uint256 id,
         address[] memory tokens,
         uint256 inIdx,
         address refundToken,
@@ -330,18 +332,21 @@ contract IndexPoolZap is ReentrancyGuard {
         uint256[] memory swaps,
         uint256 deadline
     ) internal returns (uint256 shares) {
-        uint256[] memory held = _swapForJoin(pool, tokens, inIdx, amountIn, swaps, deadline);
+        uint256[] memory held = _swapForJoin(id, tokens, inIdx, amountIn, swaps, deadline);
 
-        shares = _maxJoinShares(pool, held);
+        shares = _maxJoinShares(id, held);
         if (shares == 0) revert Slippage();
 
-        uint256[] memory needed = IIndexPool(pool).previewJoin(shares);
+        // Freshly minted shares carry no fees: `join` settles the zap before it mints.
+        uint256[] memory needed = pools.previewJoin(id, shares);
         for (uint256 index; index < tokens.length; index++) {
-            if (needed[index] != 0) tokens[index].safeApproveWithRetry(pool, needed[index]);
+            if (needed[index] != 0) {
+                tokens[index].safeApproveWithRetry(address(pools), needed[index]);
+            }
         }
-        IIndexPool(pool).join(shares, needed, deadline);
+        pools.join(id, shares, needed, deadline);
         for (uint256 index; index < tokens.length; index++) {
-            if (needed[index] != 0) tokens[index].safeApprove(pool, 0);
+            if (needed[index] != 0) tokens[index].safeApprove(address(pools), 0);
             uint256 dust = held[index] - needed[index];
             if (dust == 0) continue;
             if (index == inIdx) {
@@ -353,7 +358,7 @@ contract IndexPoolZap is ReentrancyGuard {
     }
 
     function _resolveSwapAmounts(
-        address pool,
+        uint256 id,
         uint256 count,
         uint256 inIdx,
         uint256 amountIn,
@@ -361,7 +366,7 @@ contract IndexPoolZap is ReentrancyGuard {
     ) internal view returns (uint256[] memory swaps) {
         swaps = new uint256[](count);
         if (custom.length == 0) {
-            uint256[] memory weights = IIndexPool(pool).weights();
+            uint256[] memory weights = pools.weights(id);
             for (uint256 index; index < count; index++) {
                 if (index == inIdx) continue;
                 swaps[index] = amountIn.mulWad(weights[index]);
@@ -379,7 +384,7 @@ contract IndexPoolZap is ReentrancyGuard {
     }
 
     function _swapForJoin(
-        address pool,
+        uint256 id,
         address[] memory tokens,
         uint256 inIdx,
         uint256 amountIn,
@@ -393,23 +398,17 @@ contract IndexPoolZap is ReentrancyGuard {
             if (index == inIdx) continue;
             uint256 swapIn = swaps[index];
             if (swapIn == 0) continue;
-            resolvedIn.safeApproveWithRetry(pool, swapIn);
-            (uint256 used, uint256 received) = IIndexPool(pool)
-                .swap(resolvedIn, tokens[index], swapIn, true, 0, address(this), deadline);
-            resolvedIn.safeApprove(pool, 0);
+            (uint256 used, uint256 received) =
+                _swap(id, resolvedIn, tokens[index], swapIn, deadline);
             spent += used;
             held[index] = received;
         }
         held[inIdx] = amountIn - spent;
     }
 
-    function _maxJoinShares(address pool, uint256[] memory held)
-        internal
-        view
-        returns (uint256)
-    {
-        uint256[] memory bals = IIndexPool(pool).balances();
-        uint256 supply = IIndexPool(pool).totalSupply();
+    function _maxJoinShares(uint256 id, uint256[] memory held) internal view returns (uint256) {
+        uint256[] memory bals = pools.balances(id);
+        uint256 supply = pools.totalSupply(id);
         uint256 best = type(uint256).max;
         for (uint256 index; index < held.length; index++) {
             if (bals[index] == 0) return 0;
@@ -419,82 +418,126 @@ contract IndexPoolZap is ReentrancyGuard {
         return best == type(uint256).max ? 0 : best;
     }
 
+    /// @dev Exits, collects the shares' fees, and converts everything to `tokenOut`. The fee
+    /// list is the pool's tokens (so `outIdx` indexes both) then, for a nested pool, the inner
+    /// pools' extra tokens, which the pool cannot swap and so are forwarded raw.
     function _exitToSingleToken(
-        address pool,
+        uint256 id,
         uint256 shares,
         address tokenOut,
         address receiver,
         uint256 deadline
     ) internal returns (uint256 totalOut) {
         address resolvedOut = _resolve(tokenOut);
-        address[] memory tokens = IIndexPool(pool).tokens();
+        address[] memory tokens = pools.tokens(id);
         uint256 outIdx = _findToken(tokens, resolvedOut);
-        uint256[] memory exited = _exitExact(pool, tokens, shares, deadline);
+        address[] memory fees = pools.feeTokens(id);
+        uint256[] memory exited = _exitExact(id, tokens.length, fees, shares, deadline);
 
         totalOut = exited[outIdx];
-        for (uint256 index; index < tokens.length; index++) {
+        for (uint256 index; index < fees.length; index++) {
             if (index == outIdx) continue;
             uint256 amt = exited[index];
             if (amt == 0) continue;
             (bool ok, uint256 got) =
-                _trySwapToTarget(pool, tokens[index], resolvedOut, amt, deadline);
+                _trySwapToTarget(id, fees[index], resolvedOut, amt, deadline);
             if (ok) {
                 totalOut += got;
             } else {
-                // Forward dust below `MIN_TRADE` directly so the exit never reverts or strands.
-                tokens[index].safeTransfer(receiver, amt);
+                // Forward dust below `MIN_TRADE` (or a token the pool cannot swap) directly so
+                // the exit never reverts or strands.
+                fees[index].safeTransfer(receiver, amt);
             }
         }
         if (totalOut != 0) _sendOrUnwrap(tokenOut, receiver, totalOut);
     }
 
-    function _exitExact(address pool, address[] memory tokens, uint256 shares, uint256 deadline)
-        internal
-        returns (uint256[] memory exited)
-    {
-        uint256 count = tokens.length;
-        uint256[] memory before = new uint256[](count);
-        for (uint256 index; index < count; index++) {
-            before[index] = tokens[index].balanceOf(address(this));
+    /// @dev Exits `shares` and collects, strictly, every fee the zap's shares brought, inside one
+    /// balance window over `fees`. Fees left on the zap would go to the next user's shares.
+    function _exitExact(
+        uint256 id,
+        uint256 count,
+        address[] memory fees,
+        uint256 shares,
+        uint256 deadline
+    ) internal returns (uint256[] memory exited) {
+        uint256 feeCount = fees.length;
+        uint256[] memory before = new uint256[](feeCount);
+        for (uint256 index; index < feeCount; index++) {
+            before[index] = fees[index].balanceOf(address(this));
         }
         uint256[] memory minOut = new uint256[](count);
         address[] memory deferring = new address[](0);
-        IIndexPool(pool).exit(shares, minOut, deferring, deadline);
+        pools.exit(id, shares, minOut, deferring, deadline);
+        pools.collect(id, fees);
 
-        exited = new uint256[](count);
-        for (uint256 index; index < count; index++) {
-            uint256 afterBal = tokens[index].balanceOf(address(this));
+        exited = new uint256[](feeCount);
+        for (uint256 index; index < feeCount; index++) {
+            uint256 afterBal = fees[index].balanceOf(address(this));
             if (afterBal > before[index]) exited[index] = afterBal - before[index];
         }
     }
 
     function _trySwapToTarget(
-        address pool,
+        uint256 id,
         address tokenIn,
         address tokenOut,
         uint256 amountIn,
         uint256 deadline
     ) internal returns (bool ok, uint256 amountOut) {
-        try IIndexPool(pool).quoteSwap(tokenIn, tokenOut, amountIn, true) returns (
+        try pools.quoteSwap(id, tokenIn, tokenOut, amountIn, true) returns (
             uint256, uint256 quoted
         ) {
             if (quoted == 0) return (false, 0);
         } catch {
             return (false, 0);
         }
-        tokenIn.safeApproveWithRetry(pool, amountIn);
-        (, amountOut) = IIndexPool(pool)
-            .swap(tokenIn, tokenOut, amountIn, true, 0, address(this), deadline);
-        tokenIn.safeApprove(pool, 0);
+        (, amountOut) = _swap(id, tokenIn, tokenOut, amountIn, deadline);
         return (true, amountOut);
     }
 
-    function _verifiedVaultPool(address vault) internal view returns (address pool) {
+    /// @dev One-step exact-in swap on pool `id`, approval cleared after. No pool minimum: the
+    /// caller's `minSharesOut` / `minAmountOut` bounds the whole zap.
+    function _swap(
+        uint256 id,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 deadline
+    ) internal returns (uint256 used, uint256 received) {
+        IIndexPools.Step[] memory steps = new IIndexPools.Step[](1);
+        steps[0] = IIndexPools.Step({
+            id: id,
+            tokenIn: tokenIn,
+            tokenOut: tokenOut,
+            amount: amountIn,
+            exactIn: true,
+            limit: 0
+        });
+        tokenIn.safeApproveWithRetry(address(pools), amountIn);
+        (uint256[] memory amountsIn, uint256[] memory amountsOut) =
+            pools.swap(steps, address(this), deadline);
+        tokenIn.safeApprove(address(pools), 0);
+        return (amountsIn[0], amountsOut[0]);
+    }
+
+    function _idOf(address pool) internal view returns (uint256 id) {
+        id = pools.idOf(pool);
+        if (id == 0) revert UnknownPool();
+    }
+
+    function _verifiedVaultPool(address vault)
+        internal
+        view
+        returns (address pool, uint256 id)
+    {
         if (address(vaultFactory) != address(0)) {
-            if (!vaultFactory.isVault(vault)) revert UnknownVault();
+            if (!vaultFactory.isVault(vault)) {
+                revert UnknownVault();
+            }
         }
         pool = IIndexYieldVault(vault).indexPool();
-        if (!indexPoolFactory.isPool(pool)) revert UnknownPool();
+        id = _idOf(pool);
     }
 
     function _checkCommon(address receiver, uint256 amount, uint256 deadline) internal view {

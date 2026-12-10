@@ -45,6 +45,7 @@ contract UniswapV3SwapAdapter is ISwapAdapter {
     error AmountOverflow();
     error InsufficientOutput(uint256 actual, uint256 minimum);
     error Reentrancy();
+    error PartialFill();
 
     constructor(IUniswapV3Factory factory_) {
         if (address(factory_) == address(0)) revert ZeroAddress();
@@ -93,6 +94,26 @@ contract UniswapV3SwapAdapter is ISwapAdapter {
         _locked = 1;
     }
 
+    /// @inheritdoc ISwapAdapter
+    function checkRoute(address tokenIn, address tokenOut, bytes calldata swapData)
+        external
+        view
+    {
+        (uint24[] memory fees, address[] memory intermediates) =
+            abi.decode(swapData, (uint24[], address[]));
+        uint256 hops = fees.length;
+        if (hops == 0) revert InvalidPath();
+        if (hops > MAX_HOPS) revert InvalidPath();
+        if (intermediates.length + 1 != hops) revert InvalidPath();
+        address hopIn = tokenIn;
+        for (uint256 i; i < hops; i++) {
+            address hopOut = i + 1 == hops ? tokenOut : intermediates[i];
+            if (hopIn == hopOut) revert InvalidPath();
+            if (factory.getPool(hopIn, hopOut, fees[i]) == address(0)) revert PoolNotFound();
+            hopIn = hopOut;
+        }
+    }
+
     /// @notice Canonical Uniswap V3 swap callback, verified against `factory.getPool`.
     function uniswapV3SwapCallback(
         int256 amount0Delta,
@@ -139,6 +160,9 @@ contract UniswapV3SwapAdapter is ISwapAdapter {
                 zeroForOne ? MIN_SQRT_RATIO_PLUS_ONE : MAX_SQRT_RATIO_MINUS_ONE,
                 abi.encode(hopIn, hopOut, fee)
             );
+        // The price limit is the range end, so a short fill means the pool ran out of
+        // liquidity. Revert instead of stranding the unspent input in this adapter.
+        if ((zeroForOne ? amount0 : amount1) != int256(amountIn)) revert PartialFill();
         int256 outDelta = zeroForOne ? -amount1 : -amount0;
         if (outDelta <= 0) revert ZeroAmount();
         hopOutAmt = uint256(outDelta);

@@ -19,12 +19,14 @@ contract IndexPoolAccumulationStrategy is BaseAccumulationStrategy {
     address public immutable bridgeToken;
     /// Optional second `IndexPool` containing `(bridgeToken, targetToken)`.
     address public immutable targetPool;
+    /// `IndexPools` id of `targetPool` (0 when unset).
+    uint256 public immutable targetPoolId;
     /// Optional external `ISwapAdapter` (Uniswap V3, hookless V4, or RouterSwapAdapter).
     ISwapAdapter public immutable swapAdapter;
 
     error InvalidRoute();
 
-    event YieldAccumulated(uint256 yieldShares, uint256 convertedUsd, uint256 targetOut);
+    event YieldAccumulated(uint256 convertedUsd, uint256 targetOut);
 
     constructor(
         address indexPool_,
@@ -33,7 +35,8 @@ contract IndexPoolAccumulationStrategy is BaseAccumulationStrategy {
         address targetToken_,
         address bridgeToken_,
         address targetPool_,
-        ISwapAdapter swapAdapter_
+        ISwapAdapter swapAdapter_,
+        bytes memory swapRoute_
     ) BaseAccumulationStrategy(indexPool_, oracle_, maxSlippageBps_) {
         if (targetToken_ == address(0)) revert ZeroAddress();
         bool hasPool = targetPool_ != address(0);
@@ -49,40 +52,45 @@ contract IndexPoolAccumulationStrategy is BaseAccumulationStrategy {
         targetToken = targetToken_;
         bridgeToken = twoHop ? bridgeToken_ : targetToken_;
         targetPool = targetPool_;
+        targetPoolId = _poolId(targetPool_);
         swapAdapter = swapAdapter_;
+        if (hasAdapter) {
+            _initSwapRoute(swapAdapter_, bridgeToken_, targetToken_, swapRoute_);
+        } else if (swapRoute_.length != 0) {
+            revert InvalidRoute();
+        }
     }
 
     function outputToken() external view returns (address) {
         return targetToken;
     }
 
-    /// @notice Converts `yieldShares` into `targetToken`, bounded by `IPriceOracle` prices.
-    /// @param strategyData When `swapAdapter == 0`: optional `abi.encode(uint256 minTargetOut)`.
-    /// When `swapAdapter != 0`: `abi.encode(uint256 minTargetOut, bytes externalSwapData)`.
-    function executeHarvest(uint256 yieldShares, bytes calldata strategyData)
-        external
-        nonReentrant
-        onlyVault
-        returns (uint256 outputAmount)
-    {
-        if (yieldShares == 0) revert ZeroAmount();
-        (uint256 keeperMinOut, bytes memory externalSwapData) =
-            _decodeStrategyData(strategyData);
+    /// @notice Converts the harvest's fee tokens into `targetToken`, bounded by
+    /// `IPriceOracle` prices.
+    /// @param strategyData Optional `abi.encode(uint256 minTargetOut)`. The external route is the
+    /// immutable `swapRoute`; `harvest` is permissionless, so the caller never supplies one.
+    function executeHarvest(
+        address[] calldata tokensIn,
+        uint256[] calldata amounts,
+        bytes calldata strategyData
+    ) external nonReentrant onlyVault returns (uint256 outputAmount) {
+        uint256 keeperMinOut =
+            strategyData.length == 0 ? 0 : abi.decode(strategyData, (uint256));
 
-        (address[] memory tokens, uint256[] memory received) = _exitIndexPool(yieldShares);
+        (address[] memory tokens, uint256[] memory received) = _pullFees(tokensIn, amounts);
         (uint256 intermediateOut, uint256 swappedOut, uint256 convertedUsd) =
-            _swapBasketOnPool(indexPool, tokens, received, bridgeToken);
+            _swapBasketOnPool(poolId, tokens, received, bridgeToken);
         if (intermediateOut == 0) revert NothingConverted();
 
         if (address(swapAdapter) != address(0)) {
             convertedUsd += oracle.valueUsd(bridgeToken, intermediateOut - swappedOut);
             uint256 minOut = _minOutputFromUsd(convertedUsd, targetToken);
             outputAmount = _swapViaAdapter(
-                swapAdapter, bridgeToken, targetToken, intermediateOut, minOut, externalSwapData
+                swapAdapter, bridgeToken, targetToken, intermediateOut, minOut, swapRoute
             );
         } else if (targetPool != address(0)) {
             convertedUsd += oracle.valueUsd(bridgeToken, intermediateOut - swappedOut);
-            outputAmount = _swapExactIn(targetPool, bridgeToken, targetToken, intermediateOut);
+            outputAmount = _swapExactIn(targetPoolId, bridgeToken, targetToken, intermediateOut);
             _enforceOracleFloor(convertedUsd, targetToken, outputAmount);
         } else {
             outputAmount = intermediateOut;
@@ -92,18 +100,6 @@ contract IndexPoolAccumulationStrategy is BaseAccumulationStrategy {
         if (outputAmount < keeperMinOut) revert OracleSlippage(outputAmount, keeperMinOut);
 
         targetToken.safeTransfer(vault, outputAmount);
-        emit YieldAccumulated(yieldShares, convertedUsd, outputAmount);
-    }
-
-    function _decodeStrategyData(bytes calldata strategyData)
-        internal
-        view
-        returns (uint256 keeperMinOut, bytes memory externalSwapData)
-    {
-        if (strategyData.length == 0) return (0, "");
-        if (address(swapAdapter) != address(0)) {
-            return abi.decode(strategyData, (uint256, bytes));
-        }
-        keeperMinOut = abi.decode(strategyData, (uint256));
+        emit YieldAccumulated(convertedUsd, outputAmount);
     }
 }

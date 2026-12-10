@@ -54,6 +54,8 @@ contract ChainlinkOracle is IPriceOracle {
         uint8 feedDecimals;
         uint64 maxAge;
         uint256 fixedPriceWad;
+        /// `ERC4626_VAULT` only: highest `convertToAssets(1 share)` the feed will price.
+        uint256 maxAssetsPerShare;
     }
 
     address public admin;
@@ -66,6 +68,7 @@ contract ChainlinkOracle is IPriceOracle {
     error InvalidDecimals();
     error InvalidPrice();
     error StalePrice();
+    error RateAboveCap(uint256 assetsPerShare, uint256 maxAssetsPerShare);
 
     event AdminNominated(address indexed next);
     event AdminSet(address indexed next);
@@ -110,7 +113,8 @@ contract ChainlinkOracle is IPriceOracle {
             tokenDecimals: tokenDec,
             feedDecimals: feedDec,
             maxAge: maxAge,
-            fixedPriceWad: 0
+            fixedPriceWad: 0,
+            maxAssetsPerShare: 0
         });
         emit FeedSet(token, aggregator, maxAge);
     }
@@ -127,14 +131,20 @@ contract ChainlinkOracle is IPriceOracle {
             tokenDecimals: tokenDec,
             feedDecimals: 18,
             maxAge: 0,
-            fixedPriceWad: fixedPriceWad
+            fixedPriceWad: fixedPriceWad,
+            maxAssetsPerShare: 0
         });
         emit FixedFeedSet(token, fixedPriceWad);
     }
 
     /// @notice Configures an ERC-4626 share token priced via `convertToAssets` against an already
     /// configured `CHAINLINK` or `FIXED_USD` underlying feed (1-hop, non-recursive).
-    function setVaultFeed(address vaultToken) external onlyAdmin {
+    /// @param maxAssetsPerShare Highest rate (underlying units per whole share) the feed will
+    /// price; above it `priceUsd` reverts. The live rate can be pushed up by donating to the
+    /// vault, which lowers the oracle floor of any swap that buys the share. The cap bounds
+    /// that, but real yield reaches it too and the admin must then call this again, so a thin
+    /// balance-based vault should still not be a swap output.
+    function setVaultFeed(address vaultToken, uint256 maxAssetsPerShare) external onlyAdmin {
         if (vaultToken == address(0)) revert ZeroAddress();
         address underlying = IERC4626PricedVault(vaultToken).asset();
         if (underlying == address(0)) revert ZeroAddress();
@@ -143,6 +153,9 @@ contract ChainlinkOracle is IPriceOracle {
         if (base.kind == FeedKind.ERC4626_VAULT) revert InvalidFeed();
         uint8 shareDec = IERC4626PricedVault(vaultToken).decimals();
         if (shareDec > 18) revert InvalidDecimals();
+        uint256 rate = IERC4626PricedVault(vaultToken).convertToAssets(10 ** shareDec);
+        if (rate == 0) revert InvalidPrice();
+        if (maxAssetsPerShare < rate) revert RateAboveCap(rate, maxAssetsPerShare);
         feeds[vaultToken] = Feed({
             kind: FeedKind.ERC4626_VAULT,
             aggregator: address(0),
@@ -150,7 +163,8 @@ contract ChainlinkOracle is IPriceOracle {
             tokenDecimals: shareDec,
             feedDecimals: base.tokenDecimals,
             maxAge: 0,
-            fixedPriceWad: 0
+            fixedPriceWad: 0,
+            maxAssetsPerShare: maxAssetsPerShare
         });
         emit VaultFeedSet(vaultToken, underlying);
     }
@@ -170,6 +184,9 @@ contract ChainlinkOracle is IPriceOracle {
             uint256 assetsPerShare =
                 IERC4626PricedVault(token).convertToAssets(10 ** entry.tokenDecimals);
             if (assetsPerShare == 0) revert InvalidPrice();
+            if (assetsPerShare > entry.maxAssetsPerShare) {
+                revert RateAboveCap(assetsPerShare, entry.maxAssetsPerShare);
+            }
             uint256 basePx = _directPriceUsd(base);
             return assetsPerShare.fullMulDiv(basePx, 10 ** base.tokenDecimals);
         }

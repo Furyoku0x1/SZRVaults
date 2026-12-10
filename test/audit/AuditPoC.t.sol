@@ -4,7 +4,7 @@ pragma solidity 0.8.30;
 // Audit regression tests. Each began as a proof of concept for the finding it names and now
 // PASSES only while the fix holds. See docs/audit/2026-12-08-audit.md for each ID.
 
-import { Test } from "forge-std/Test.sol";
+import { Test, Vm } from "forge-std/Test.sol";
 import { CoreWriterLib } from "../../src/elysium/CoreWriterLib.sol";
 import { CoreWriterPerpLane } from "../../src/elysium/CoreWriterPerpLane.sol";
 import { HyperCorePrecompiles } from "../../src/elysium/HyperCorePrecompiles.sol";
@@ -38,7 +38,7 @@ contract OptionsAuditPoC is BorroOptionsStrategyTest {
     function test_H01_buyAskIsCuratorOnly() public {
         (BorroOptionsStrategy strat, IndexYieldVault v) =
             _deployOptionsVault(true, false, 10_200, 11_500, 500);
-        pool.setGrowthIndex(1.1e18);
+        _accrueOptionsYield();
         v.harvest("");
         uint256 budget = strat.optionBudgetUsdg();
 
@@ -56,9 +56,11 @@ contract OptionsAuditPoC is BorroOptionsStrategyTest {
     function test_M01_optionBudgetMatchesBalance() public {
         (BorroOptionsStrategy strat, IndexYieldVault v) =
             _deployOptionsVault(true, false, 10_200, 11_500, 500);
-        pool.setGrowthIndex(1.1e18);
+        _accrueOptionsYield();
         v.harvest("");
-        pool.setGrowthIndex(1.2e18);
+        // Pre-fix the second harvest counted this idle budget again as new proceeds.
+        assertGt(strat.optionBudgetUsdg(), 0, "idle budget before the second harvest");
+        _accrueOptionsYield();
         v.harvest("");
         assertEq(strat.optionBudgetUsdg(), usdg.balanceOf(address(strat)));
     }
@@ -75,14 +77,45 @@ contract OptionsAuditPoC is BorroOptionsStrategyTest {
 
     /// H-02: an idle quote balance no longer pads the oracle floor.
     function test_H02_oracleFloorIgnoresIdleBalance() public {
-        (, IndexYieldVault v) = _deployOptionsVault(true, false, 10_200, 11_500, 500);
-        pool.setGrowthIndex(1.1e18);
-        v.harvest(""); // fair harvest leaves ~5,450 USDG idle in the strategy
+        (BorroOptionsStrategy strat, IndexYieldVault v) =
+            _deployOptionsVault(true, false, 10_200, 11_500, 500);
+        _accrueOptionsYield();
+        v.harvest(""); // fair harvest leaves the budget idle in the strategy
 
-        pool.setSwapSkewBps(5_000);
-        pool.setGrowthIndex(1.101e18);
-        vm.expectPartialRevert(BaseAccumulationStrategy.OracleSlippage.selector);
+        // A real SPY dump just past the 1% tolerance: its SPY fees are the vault's new yield,
+        // and selling them into USDG now clears a little under the oracle.
+        _skewPool(poolId, address(spy), address(usdg), 150);
+        (uint256 spyIn, uint256 usdgIn) = _owedSpyUsdg(v);
+        (, uint256 proceeds) = pools.quoteSwap(poolId, address(spy), address(usdg), spyIn, true);
+        uint256 keep = 10_000 - strat.maxSlippageBps();
+        uint256 spyUsd6 = oracle.valueUsd(address(spy), spyIn) / 1e12; // USDG is fixed at $1
+        uint256 floor = spyUsd6 * keep / 10_000;
+        assertLt(proceeds, floor, "fixed floor: swapped leg alone is short");
+
+        // Pre-fix: the whole USDG balance (idle budget + new USDG fees) was counted on both
+        // sides, so 1% of the idle budget absorbed the shortfall and the harvest went through.
+        uint256 quoteHeld = usdg.balanceOf(address(strat)) + usdgIn;
+        uint256 preFixFloor = (quoteHeld + spyUsd6) * keep / 10_000;
+        assertGe(quoteHeld + proceeds, preFixFloor, "pre-fix floor would have passed");
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                BaseAccumulationStrategy.OracleSlippage.selector, proceeds, floor
+            )
+        );
         v.harvest("");
+    }
+
+    function _owedSpyUsdg(IndexYieldVault v)
+        internal
+        view
+        returns (uint256 spyIn, uint256 usdgIn)
+    {
+        (address[] memory list, uint256[] memory owed) = v.harvestable();
+        for (uint256 i; i < list.length; i++) {
+            if (list[i] == address(spy)) spyIn = owed[i];
+            if (list[i] == address(usdg)) usdgIn = owed[i];
+        }
     }
 }
 
@@ -113,7 +146,7 @@ contract CoreAuditPoC is StrategiesTest {
         CoreWriterAccumulationStrategy strat = new CoreWriterAccumulationStrategy(cfg);
         IndexYieldVault v = _seedVault(address(strat));
 
-        mainPool.setGrowthIndex(1.1e18);
+        _accrueMainYield();
         v.harvest("");
         assertGt(bridgeAddr.balance, 150 ether, "native value reached the bridge");
         assertEq(whype.balanceOf(bridgeAddr), 0, "no wrapped tokens sent");
@@ -151,19 +184,21 @@ contract CoreAuditPoC is StrategiesTest {
         CoreWriterAccumulationStrategy strat =
             _deployCoreStrat(CoreWriterAccumulationStrategy.CoreMode.SPOT_ORDER);
         IndexYieldVault v = _seedVault(address(strat));
-        mainPool.setGrowthIndex(1.1e18);
+        _accrueMainYield();
         v.harvest("");
 
         // Nothing has been credited anywhere yet: there is no fair receipt price, so wait.
-        mainPool.setGrowthIndex(1.101e18); // tiny new yield (~$90)
+        _accruePoolFees(mainPoolId, 1, 30); // tiny new yield (~1% of the first, ~$90)
         vm.expectRevert(CoreWriterAccumulationStrategy.OrderInFlight.selector);
         v.harvest("");
 
-        whype.mint(address(strat), 180e18); // $9,000 bridged back for receipt holders
+        // The whole first harvest comes back as WHYPE at $50 for receipt holders.
         uint256 bridgedBefore = usdc.balanceOf(bridgeAddr);
+        uint256 settled = bridgedBefore * 1e12 / 50;
+        whype.mint(address(strat), settled);
         v.harvest("");
 
-        assertEq(whype.balanceOf(address(strat)), 180e18, "settlement balance untouched");
+        assertEq(whype.balanceOf(address(strat)), settled, "settlement balance untouched");
         assertLt(usdc.balanceOf(bridgeAddr) - bridgedBefore, 200e6, "only new yield bridged");
     }
 
@@ -204,11 +239,38 @@ contract CoreAuditPoC is StrategiesTest {
         CoreWriterAccumulationStrategy strat =
             _deployCoreStrat(CoreWriterAccumulationStrategy.CoreMode.SPOT_ORDER);
         IndexYieldVault v = _seedVault(address(strat));
-        mainPool.setGrowthIndex(1.1e18);
-        uint256 pending = v.harvestableYieldShares();
-        (uint256 harvested,,) = v.harvest(pending / 4, "");
-        assertEq(harvested, pending / 4);
-        assertEq(v.pendingYieldShares(), pending - pending / 4);
+        _accrueMainYield();
+        (address[] memory list, uint256[] memory pending) = v.harvestable();
+        uint256[] memory quarter = new uint256[](list.length);
+        for (uint256 i; i < list.length; i++) {
+            assertGt(pending[i], 0);
+            quarter[i] = pending[i] / 4;
+        }
+
+        vm.recordLogs();
+        v.harvest(quarter, "");
+        uint256[] memory harvested = _harvestedAmounts(address(v));
+        for (uint256 i; i < list.length; i++) {
+            assertEq(harvested[i], pending[i] / 4, "only the requested piece left");
+            // The rest stays in the vault; fees on the strategy's own swaps are not yet collected.
+            assertEq(
+                MockERC20(list[i]).balanceOf(address(v)),
+                pending[i] - pending[i] / 4,
+                "rest kept"
+            );
+        }
+    }
+
+    function _harvestedAmounts(address vault) internal returns (uint256[] memory amounts) {
+        bytes32 topic = keccak256("Harvested(address,uint256[],uint256,uint256)");
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i; i < logs.length; i++) {
+            if (logs[i].emitter != vault) continue;
+            if (logs[i].topics[0] != topic) continue;
+            (amounts,,) = abi.decode(logs[i].data, (uint256[], uint256, uint256));
+            return amounts;
+        }
+        revert("no Harvested event");
     }
 }
 
@@ -223,6 +285,7 @@ contract LaneAuditPoC is Test {
                 coreWriter: writer,
                 coreBridgeTarget: BRIDGE,
                 coreUsdcToken: 0,
+                perpAsset: 0,
                 perpPriceDecimals: 4,
                 perpSzDecimals: 2,
                 curator: address(this),
@@ -380,7 +443,7 @@ contract CollateralAuditPoC is MorphoBorroTest {
 contract PerpAuditPoC is PerpRatchetStrategyTest {
     /// G-03: low leverage with no profit is undeployed margin; it is scaled in, not skimmed.
     function test_G03_undeployedMarginScalesInInsteadOfSkimming() public {
-        pool.setGrowthIndex(1.1e18);
+        _accruePerpYield();
         vault.harvest("");
         uint64 deposited = uint64(strategy.depositedUsd6());
 

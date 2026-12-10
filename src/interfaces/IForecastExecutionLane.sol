@@ -35,6 +35,12 @@ interface IForecastExecutionLane {
 
     function validateMarket(MarketRef calldata m) external view returns (bool valid);
 
+    /// @notice Whether a ticket with this `lifetime` and `band` is inside the market's limits.
+    function validateTicket(MarketRef calldata m, uint32 lifetime, uint64 band)
+        external
+        view
+        returns (bool valid);
+
     function depositCash(address kernel, uint256 amount) external;
 
     function openPosition(
@@ -63,7 +69,7 @@ interface IForecastExecutionLane {
         uint256 deadline
     ) external returns (uint256 nonce, bytes32 digest);
 
-    function revokeInsideSale(address kernel, uint256 nonce, bytes32 digest) external;
+    function revokeInsideSale(bytes32 digest) external returns (uint256 nonce);
 
     function withdrawCash(address kernel, uint256 amount, address to) external;
 }

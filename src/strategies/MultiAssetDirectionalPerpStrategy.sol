@@ -48,6 +48,7 @@ contract MultiAssetDirectionalPerpStrategy is BaseAccumulationStrategy, IPerpExe
         address rewardToken;
         address spotSwapPool;
         ISwapAdapter spotSwapAdapter;
+        bytes swapRoute;
         bool isLong;
         uint32[] assets;
         uint16[] targetWeightsBps;
@@ -80,6 +81,8 @@ contract MultiAssetDirectionalPerpStrategy is BaseAccumulationStrategy, IPerpExe
     uint8 public immutable fundingDecimals;
     address public immutable rewardToken;
     address public immutable spotSwapPool;
+    /// `IndexPools` id of `spotSwapPool` (0 when unset).
+    uint256 public immutable spotSwapPoolId;
     ISwapAdapter public immutable spotSwapAdapter;
     bool public immutable isLong;
     uint16 public immutable maxAssetWeightBps;
@@ -104,6 +107,8 @@ contract MultiAssetDirectionalPerpStrategy is BaseAccumulationStrategy, IPerpExe
     uint64 public actionCooldown;
 
     uint64 public lastActionTime;
+    /// Emergency deleverage has its own cooldown so no other action can lock it out.
+    uint64 public lastEmergencyTime;
     uint128 public nextCloid;
     bytes32 public pendingIntentId;
     uint256 public depositedUsd6;
@@ -127,7 +132,7 @@ contract MultiAssetDirectionalPerpStrategy is BaseAccumulationStrategy, IPerpExe
     event WeightsUpdated(uint16[] weightsBps);
     event ActionCooldownSet(uint64 cooldown);
     event SweepBountyLowered(uint16 bountyBps);
-    event HarvestFundedPerp(uint256 yieldShares, uint256 fundingAmount, uint64 usd6);
+    event HarvestFundedPerp(uint256 fundingAmount, uint64 usd6);
     event AssetActionExecuted(
         uint32 indexed asset,
         ActionKind indexed kind,
@@ -156,7 +161,13 @@ contract MultiAssetDirectionalPerpStrategy is BaseAccumulationStrategy, IPerpExe
         fundingDecimals = IStrategyToken(cfg.fundingToken).decimals();
         rewardToken = cfg.rewardToken;
         spotSwapPool = cfg.spotSwapPool;
+        spotSwapPoolId = _poolId(cfg.spotSwapPool);
         spotSwapAdapter = cfg.spotSwapAdapter;
+        if (cfg.swapRoute.length != 0) {
+            _initSwapRoute(
+                cfg.spotSwapAdapter, cfg.fundingToken, cfg.rewardToken, cfg.swapRoute
+            );
+        }
         isLong = cfg.isLong;
         maxAssetWeightBps = cfg.maxAssetWeightBps;
         minLeverageBps = cfg.minLeverageBps;
@@ -237,16 +248,14 @@ contract MultiAssetDirectionalPerpStrategy is BaseAccumulationStrategy, IPerpExe
     /// @notice Called by `IndexYieldVault.harvest()`. Converts harvested shares into
     /// `fundingToken` and deposits isolated margin into `lane`. Keepers then call
     /// `rebalanceAsset(asset)` per market to allocate across the basket.
-    function executeHarvest(uint256 yieldShares, bytes calldata)
-        external
-        nonReentrant
-        onlyVault
-        returns (uint256)
-    {
-        if (yieldShares == 0) revert ZeroAmount();
-        (address[] memory tokens, uint256[] memory received) = _exitIndexPool(yieldShares);
+    function executeHarvest(
+        address[] calldata tokensIn,
+        uint256[] calldata amounts,
+        bytes calldata
+    ) external nonReentrant onlyVault returns (uint256) {
+        (address[] memory tokens, uint256[] memory received) = _pullFees(tokensIn, amounts);
         (uint256 fundingAmount, uint256 swappedOut, uint256 swappedUsd) =
-            _swapBasketOnPool(indexPool, tokens, received, fundingToken);
+            _swapBasketOnPool(poolId, tokens, received, fundingToken);
         if (fundingAmount == 0) revert NothingConverted();
         _enforceSwapFloor(swappedUsd, fundingToken, swappedOut);
 
@@ -257,16 +266,25 @@ contract MultiAssetDirectionalPerpStrategy is BaseAccumulationStrategy, IPerpExe
         fundingToken.safeApprove(address(lane), 0);
         lastDepositTime = uint64(block.timestamp);
         depositedUsd6 += usd6;
-        emit HarvestFundedPerp(yieldShares, fundingAmount, usd6);
+        emit HarvestFundedPerp(fundingAmount, usd6);
         return 0;
     }
 
     /// @notice Permissionless per-asset rebalance tick handling emergency deleverage, profit
     /// skims, weight trims, and basis-guarded scale-ins in the locked `isLong` direction.
+    /// @dev Above `emergencyLeverageBps` the `asset` argument is ignored and the largest leg is
+    /// trimmed, on a cooldown separate from every other action.
     function rebalanceAsset(uint32 asset) external nonReentrant returns (ActionKind executed) {
         if (!isAllowedAsset[asset]) revert AssetNotAllowed();
-        if (_coolingDown()) revert CooldownActive();
         _forgetLiquidatedMargin();
+        if (_isEmergency()) {
+            // The contract picks the leg: a caller-chosen dust leg would use up the cooldown
+            // and leave the large one untouched.
+            if (_coolingDown(lastEmergencyTime)) revert CooldownActive();
+            asset = _largestLeg();
+        } else if (_coolingDown(lastActionTime)) {
+            revert CooldownActive();
+        }
 
         AssetPlan memory plan = planAssetAction(asset);
         if (plan.kind == ActionKind.NONE) revert NoActionNeeded();
@@ -287,6 +305,7 @@ contract MultiAssetDirectionalPerpStrategy is BaseAccumulationStrategy, IPerpExe
         if (intentId != pendingIntentId) return;
         pendingIntentId = bytes32(0);
         lastActionTime = 0;
+        lastEmergencyTime = 0;
     }
 
     /// @notice Sweeps withdrawn profits into `IndexYieldVault` (optionally converting to
@@ -295,11 +314,15 @@ contract MultiAssetDirectionalPerpStrategy is BaseAccumulationStrategy, IPerpExe
         return sweepProfits(0, "");
     }
 
+    /// @param swapData Empty for the fixed `swapRoute`. Non-empty only from the curator and only
+    /// when no route is fixed (a per-swap aggregator adapter): a caller-chosen route can keep
+    /// the whole oracle slippage allowance.
     function sweepProfits(uint256 maxAmount, bytes memory swapData)
         public
         nonReentrant
         returns (uint256 rewardSent, uint256 keeperPaid)
     {
+        _checkSwapData(swapData, curator);
         lane.claimWithdrawn(fundingToken, address(this));
         uint256 available = fundingToken.balanceOf(address(this));
         if (maxAmount != 0) {
@@ -344,14 +367,22 @@ contract MultiAssetDirectionalPerpStrategy is BaseAccumulationStrategy, IPerpExe
         if (portNtl != 0) {
             if (levBps < minLeverageBps) {
                 if (equity >= depositedUsd6 + minSkimUsd6) {
-                    return _planProfitRatchet(
+                    // A profit too small to skim must not block the trim and scale-in below.
+                    AssetPlan memory skimPlan = _planProfitRatchet(
                         equity, portNtl, assetNtl, margin.withdrawableUsd6, levBps
                     );
+                    if (skimPlan.kind != ActionKind.NONE) return skimPlan;
                 }
             }
         }
-        if (assetNtl > targetAssetNtl) {
-            uint256 trim = assetNtl - targetAssetNtl;
+        // Trim only what is above both the asset's target and its weight share of the live
+        // book. The share test alone would sell a leg that was filled before the others; the
+        // target test alone would sell an on-weight basket in every drawdown, because falling
+        // equity lowers the target without changing shares.
+        uint256 weightCapNtl = portNtl.fullMulDiv(weightBps[asset], 10_000);
+        if (weightCapNtl < targetAssetNtl) weightCapNtl = targetAssetNtl;
+        if (assetNtl > weightCapNtl) {
+            uint256 trim = assetNtl - weightCapNtl;
             if (trim >= minOrderNotionalUsd6) {
                 plan.kind = ActionKind.WEIGHT_TRIM;
                 plan.orderNotionalUsd6 = trim;
@@ -456,6 +487,7 @@ contract MultiAssetDirectionalPerpStrategy is BaseAccumulationStrategy, IPerpExe
         if (sz == 0) return false;
         if (limitPx == 0) return false;
         lastActionTime = uint64(block.timestamp);
+        if (plan.kind == ActionKind.DELEVERAGE) lastEmergencyTime = uint64(block.timestamp);
 
         uint128 cloid = ++nextCloid;
         bytes32 intentId = lane.submitOrder(
@@ -480,12 +512,13 @@ contract MultiAssetDirectionalPerpStrategy is BaseAccumulationStrategy, IPerpExe
         if (rewardToken == fundingToken) return available;
         uint256 usdVal = oracle.valueUsd(fundingToken, available);
         if (address(spotSwapAdapter) != address(0)) {
+            if (swapData.length == 0) swapData = swapRoute;
             uint256 minOut = _minOutputFromUsd(usdVal, rewardToken);
             return _swapViaAdapter(
                 spotSwapAdapter, fundingToken, rewardToken, available, minOut, swapData
             );
         }
-        outAmount = _swapExactIn(spotSwapPool, fundingToken, rewardToken, available);
+        outAmount = _swapExactIn(spotSwapPoolId, fundingToken, rewardToken, available);
         _enforceOracleFloor(usdVal, rewardToken, outAmount);
     }
 
@@ -498,9 +531,30 @@ contract MultiAssetDirectionalPerpStrategy is BaseAccumulationStrategy, IPerpExe
         if (equity < depositedUsd6) depositedUsd6 = equity;
     }
 
-    function _coolingDown() internal view returns (bool) {
-        if (lastActionTime == 0) return false;
-        return block.timestamp < uint256(lastActionTime) + uint256(actionCooldown);
+    function _coolingDown(uint64 last) internal view returns (bool) {
+        if (last == 0) return false;
+        return block.timestamp < uint256(last) + uint256(actionCooldown);
+    }
+
+    function _isEmergency() internal view returns (bool) {
+        if (emergencyLeverageBps == 0) return false;
+        IPerpExecutionLane.MarginState memory margin = lane.marginState();
+        uint256 equity =
+            margin.accountValueUsd6 > 0 ? uint256(int256(margin.accountValueUsd6)) : 0;
+        return _leverageBps(equity, uint256(margin.ntlPosUsd6)) > emergencyLeverageBps;
+    }
+
+    function _largestLeg() internal view returns (uint32 largest) {
+        uint256 count = allowedAssets.length;
+        uint256 best;
+        largest = allowedAssets[0];
+        for (uint256 i; i < count; i++) {
+            uint256 ntl = uint256(lane.livePosition(allowedAssets[i]).notionalUsd6);
+            if (ntl > best) {
+                best = ntl;
+                largest = allowedAssets[i];
+            }
+        }
     }
 
     function _leverageBps(uint256 equity, uint256 ntl) internal pure returns (uint256) {
@@ -527,6 +581,9 @@ contract MultiAssetDirectionalPerpStrategy is BaseAccumulationStrategy, IPerpExe
             uint32 a = list[i];
             if (isAllowedAsset[a]) revert InvalidAssets();
             if (weights[i] > maxW) revert InvalidWeights();
+            // Reverts on a lane that cannot read this market (for example decimals not set):
+            // the emergency path reads every leg, so one unreadable asset would block it.
+            lane.livePosition(a);
             isAllowedAsset[a] = true;
             weightBps[a] = weights[i];
             allowedAssets.push(a);

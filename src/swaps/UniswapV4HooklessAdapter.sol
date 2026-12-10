@@ -117,6 +117,27 @@ contract UniswapV4HooklessAdapter is ISwapAdapter {
         _locked = 1;
     }
 
+    /// @inheritdoc ISwapAdapter
+    /// @dev Checks the path shape only; this minimal `IPoolManager` interface cannot read
+    /// whether a pool is initialized, so deployers must still run one swap before going live.
+    function checkRoute(address tokenIn, address tokenOut, bytes calldata swapData)
+        external
+        pure
+    {
+        (uint24[] memory fees, int24[] memory tickSpacings, address[] memory intermediates) =
+            abi.decode(swapData, (uint24[], int24[], address[]));
+        uint256 hops = fees.length;
+        _validatePath(hops, tickSpacings.length, intermediates.length);
+        address hopIn = tokenIn;
+        for (uint256 i; i < hops; i++) {
+            address hopOut = i + 1 == hops ? tokenOut : intermediates[i];
+            if (hopOut == address(0)) revert ZeroAddress();
+            if (hopIn == hopOut) revert InvalidPath();
+            if (tickSpacings[i] <= 0) revert InvalidTickSpacing();
+            hopIn = hopOut;
+        }
+    }
+
     /// @notice Canonical Uniswap V4 `IUnlockCallback` invoked by `poolManager.unlock`.
     function unlockCallback(bytes calldata raw) external returns (bytes memory) {
         if (msg.sender != address(poolManager)) revert NotPoolManager();

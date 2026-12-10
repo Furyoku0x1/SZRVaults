@@ -39,7 +39,7 @@ abstract contract StrategyWorld is PoolsWorld {
             MockERC20(sortedTokens[i]).mint(address(this), sortedAmounts[i]);
             MockERC20(sortedTokens[i]).approve(address(pools), FAR);
         }
-        id = admin.create("Index", "IDX", sortedTokens, sortedWeights, fee_, address(0), 0);
+        id = admin.create("Index", "IDX", sortedTokens, sortedWeights, fee_, address(0));
         admin.start(id, sortedAmounts, shares_, FAR);
         share = _share(id);
     }

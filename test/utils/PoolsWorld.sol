@@ -5,8 +5,8 @@ import { Test } from "forge-std/Test.sol";
 import { ERC20 } from "solady/tokens/ERC20.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
 import { ISzrLiquidity } from "szr/interfaces/ISzrModules.sol";
-import { IndexPools } from "szr/index/IndexPools.sol";
-import { IndexPoolsAux } from "szr/index/IndexPoolsAux.sol";
+import { IndexPools } from "szr/index/pools/IndexPools.sol";
+import { IndexPoolsAux } from "szr/index/pools/IndexPoolsAux.sol";
 import { IIndexPools } from "../../src/interfaces/IIndexPools.sol";
 
 /// @notice 18-decimal test token that can be paused (every transfer reverts) or made to burn
@@ -223,7 +223,7 @@ contract PoolsWorld is Test {
             SafeTransferLib.safeApproveWithRetry(sorted[i], address(on), FAR);
         }
         IndexPoolsAux creator = IndexPoolsAux(address(on));
-        id = creator.create("Index", "IDX", sorted, sortedWeights, FEE, address(0), 0);
+        id = creator.create("Index", "IDX", sorted, sortedWeights, FEE, address(0));
         creator.start(id, sortedAmounts, shares, FAR);
     }
 
@@ -276,7 +276,7 @@ contract PoolsWorld is Test {
         internal
         returns (uint256 id)
     {
-        id = admin.create("Index", "IDX", list, weights, fee, address(0), 0);
+        id = admin.create("Index", "IDX", list, weights, fee, address(0));
         uint256[] memory amounts = new uint256[](list.length);
         for (uint256 i; i < list.length; i++) {
             amounts[i] = START_UNITS;
@@ -297,7 +297,7 @@ contract PoolsWorld is Test {
         bool shareFirst = innerShare < plain[0];
         list[0] = shareFirst ? innerShare : plain[0];
         list[1] = shareFirst ? plain[0] : innerShare;
-        id = admin.create("Outer", "OUT", list, _equalWeights(2), FEE, address(0), 0);
+        id = admin.create("Outer", "OUT", list, _equalWeights(2), FEE, address(0));
         uint256[] memory amounts = new uint256[](2);
         amounts[0] = 1e23;
         amounts[1] = 1e23;

@@ -4,7 +4,7 @@ pragma solidity 0.8.30;
 import { ERC20 } from "solady/tokens/ERC20.sol";
 import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
-import { IndexPoolsAux } from "szr/index/IndexPoolsAux.sol";
+import { IndexPoolsAux } from "szr/index/pools/IndexPoolsAux.sol";
 import { IIndexPools } from "../src/interfaces/IIndexPools.sol";
 import { IYieldStrategy } from "../src/interfaces/IYieldStrategy.sol";
 import { IndexYieldVault } from "../src/vault/IndexYieldVault.sol";

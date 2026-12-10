@@ -5,7 +5,7 @@ import { Vm } from "forge-std/Vm.sol";
 import { console2 } from "forge-std/console2.sol";
 import { ERC20 } from "solady/tokens/ERC20.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
-import { IndexPools } from "szr/index/IndexPools.sol";
+import { IndexPools } from "szr/index/pools/IndexPools.sol";
 import { IIndexPools, IIndexShare } from "../src/interfaces/IIndexPools.sol";
 import { PoolsToken, PoolsWorld } from "./utils/PoolsWorld.sol";
 

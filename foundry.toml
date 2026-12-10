@@ -13,8 +13,13 @@ auto_detect_remappings = false
 remappings = [
     "solady/=lib/solady/src/",
     "forge-std/=lib/forge-std/src/",
+    "szr/=../SZR/src/",
 ]
-code_size_limit = 131072
+# The IndexPools singleton is compiled from the sibling SZR repo (docs/specs/index-pools-port.md).
+allow_paths = ["../SZR"]
+# Test harnesses embed several strategies each; this does not relax the 24,576-byte
+# mainnet limit, so check `forge build --sizes` before deploying.
+code_size_limit = 262144
 
 [profile.default.fuzz]
 runs = 256
@@ -23,6 +28,16 @@ runs = 256
 runs = 64
 depth = 64
 fail_on_revert = true
+
+# Ethereum Amsterdam's gas rules, mirroring SZR's profile: used to measure the vault's
+# collect gas caps (docs/specs/index-pools-port.md 9.2). Own build directories, so the two
+# rule sets never overwrite each other.
+[profile.amsterdam]
+out = "out-amsterdam"
+cache_path = "cache-amsterdam"
+evm_version = "amsterdam"
+# Pool creation alone costs about 26M gas under these rules.
+gas_limit = 9223372036854775807
 
 [fmt]
 line_length = 96
